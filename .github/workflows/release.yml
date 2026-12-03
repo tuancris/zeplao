@@ -126,15 +126,16 @@ jobs:
         run: |
           set -euo pipefail
           {
-            echo '> **ZepLao không phải sản phẩm của VNG/Zalo.** Dùng client không chính thức có thể khiến tài khoản bị hạn chế hoặc khoá. Đọc [tuyên bố miễn trừ trách nhiệm](https://github.com/'"$GITHUB_REPOSITORY"'#tuyên-bố-miễn-trừ-trách-nhiệm) trước khi cài.'
+            echo '> [!CAUTION]'
+            echo '> **ZepLao is not a product of VNG or Zalo.** Using an unofficial client may cause Zalo to restrict or lock your account. Read the [Disclaimer](https://github.com/'"$GITHUB_REPOSITORY"'#disclaimer) before installing.'
             echo
-            echo '| Tải về | Dành cho |'
+            echo '| Download | For |'
             echo '|---|---|'
-            echo "| \`ZepLao-$VERSION-windows-x64-setup.exe\` | Windows 10/11, bộ cài |"
-            echo "| \`ZepLao-$VERSION-windows-x64-portable.zip\` | Windows 10/11, chạy không cần cài |"
-            echo "| \`ZepLao-$VERSION-macos-universal.dmg\` | macOS 11+, Apple Silicon và Intel |"
+            echo "| \`ZepLao-$VERSION-windows-x64-setup.exe\` | Windows 10/11, installer (English / Tiếng Việt) |"
+            echo "| \`ZepLao-$VERSION-windows-x64-portable.zip\` | Windows 10/11, portable, no install |"
+            echo "| \`ZepLao-$VERSION-macos-universal.dmg\` | macOS 11+, Apple Silicon and Intel |"
             echo
-            echo 'Cần cài sẵn [Zalo PC](https://zalo.me/pc) để đồng bộ tin nhắn cũ từ điện thoại.'
+            echo 'Syncing old messages from your phone requires [Zalo PC](https://zalo.me/pc) to be installed. The installers are not code-signed; see the README for the SmartScreen / Gatekeeper steps.'
             echo
             awk -v v="$VERSION" 'index($0, "## [" v "]") == 1 { f = 1; next } f && /^## / { exit } f { print }' CHANGELOG.md
           } > notes.md

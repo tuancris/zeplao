@@ -41,11 +41,28 @@ needs a second copy of Zalo. ZepLao is a single native program: the UI is drawn 
 
 | | ZepLao |
 |---|---|
-| RAM, logged in, group chat with images open | **~84 MB** |
-| RAM on the QR login screen | ~82 MB |
+| RAM in active use (one account, chats and images open) | **~60–75 MB** |
+| RAM while in the background (minimized, in the tray or another window focused) | **~10 MB** |
+| CPU while idle | ~0% |
 | Multiple accounts | One program, one window |
 
-<sub>Measured on Windows 11 with one account, using the "Memory (private working set)" column in Task Manager. Your numbers will vary with the images, stickers and chats you have open.</sub>
+<sub>Measured with ZepLao 1.1.4 on Windows 11, one logged-in account, using the "Memory (active private
+working set)" column in Task Manager. After about 20 seconds in the background ZepLao hands unused
+memory back to Windows; it comes back instantly when you return to the window. Your numbers will vary
+with the images, stickers and chats you have open.</sub>
+
+### How it stays light
+
+- **Native UI, no browser engine.** The interface is drawn with egui on the GPU; there is no Chromium,
+  no Node.js and no per-account browser process.
+- **Batched saves.** Bursts of incoming messages are coalesced into at most one database write every
+  1.5 s instead of copying and rewriting the whole chat list on every event.
+- **Windows Segment Heap** is enabled in the executable manifest, which returns freed memory to the OS
+  and fragments less.
+- **Background trim.** When the window is hidden or unfocused, caches are released and the working set
+  is trimmed.
+- **Bounded caches.** Decoded images and avatars are capped at 32 MB and reloaded from disk on demand.
+- **No helper processes.** Notification sounds, folder pickers and voice playback run in-process.
 
 ## Features
 

@@ -153,6 +153,7 @@ mod win32_frameless {
 
     const WM_STYLECHANGING: u32 = 0x007C;
     const WM_NCDESTROY: u32 = 0x0082;
+    const WM_NCACTIVATE: u32 = 0x0086;
 
     // winit 0.30 keeps WS_CAPTION | WS_THICKFRAME and WS_EX_WINDOWEDGE even for undecorated
     // windows. Intel/hybrid WGL drivers use AdjustWindowRectEx on those bits and shift rendering,
@@ -348,6 +349,12 @@ mod win32_frameless {
                 style_struct.style_new = strip_ex_style_bits(style_struct.style_new);
             }
         }
+
+        // A modal dialog (folder picker, message box) disables + deactivates this window. The
+        // default `WM_NCACTIVATE` then repaints a classic non-client strip, which flashes white
+        // along the top edge of our frameless window. `l_param = -1` tells DefWindowProc to update
+        // the activation state without repainting the non-client area.
+        let l_param = if msg == WM_NCACTIVATE { -1 } else { l_param };
 
         let orig = if msg == WM_NCDESTROY {
             let removed = remove_orig_wndproc(hwnd);
@@ -1961,6 +1968,8 @@ pub struct ZaloGuiApp {
     /// Sidebar list cache (query, filter, len, fingerprint, selected, indices, at).
     /// Avoids re-filter+sort (~1300 threads) every repaint (#135).
     thread_list_cache: crate::gui::workspace::ThreadListCache,
+    /// When a debounced thread-list persist is due (`persist_threads_async` only marks it).
+    persist_due: std::cell::Cell<Option<std::time::Instant>>,
     /// LLM connection test result (transient, not persisted).
     llm_test_result: Option<String>,
     llm_test_pending: bool,
@@ -2434,6 +2443,7 @@ impl ZaloGuiApp {
             sidebar_collapsed: false,
             last_sidebar_rail: false,
             thread_list_cache: None,
+            persist_due: std::cell::Cell::new(None),
             llm_test_result: None,
             llm_test_pending: false,
             profile_menu_open: false,
@@ -2454,7 +2464,7 @@ impl ZaloGuiApp {
             sticker_picker_open: false,
             sticker_tab: StickerTab::Popular,
             sticker_textures: HashMap::new(),
-            texture_lru: crate::media_resources::ResourceLru::new(64 * 1024 * 1024),
+            texture_lru: crate::media_resources::ResourceLru::new(32 * 1024 * 1024),
             last_frame_textures: HashSet::new(),
             loading_stickers: HashSet::new(),
             failed_stickers: HashMap::new(),
@@ -3504,8 +3514,45 @@ impl ZaloGuiApp {
     /// socket control events (`pin_message` / `unpin_topic`) instead.
     fn maybe_refresh_board_pins(&mut self) {}
 
+    /// Mark the thread list dirty. The actual write happens at most once per
+    /// [`PERSIST_DEBOUNCE`] in [`Self::flush_persist_threads`]: each write clones every thread
+    /// and upserts every in-RAM message, and this is called from ~40 places, often several
+    /// times per incoming message.
     fn persist_threads_async(&self) {
         self.publish_known_threads();
+        if self.user_uin.is_empty() {
+            return;
+        }
+        if self.persist_due.get().is_none() {
+            self.persist_due
+                .set(Some(std::time::Instant::now() + PERSIST_DEBOUNCE));
+        }
+    }
+
+    /// Write a pending debounced persist synchronously, for the current account.
+    ///
+    /// Called before the thread list or `user_uin` is replaced (logout, account switch, exit),
+    /// where the async worker path would drop it or attribute it to the wrong account.
+    fn persist_threads_now(&self) {
+        if self.persist_due.take().is_none() || self.user_uin.is_empty() {
+            return;
+        }
+        let db_path = crate::store::db_path_for_account(&self.user_uin);
+        if let Ok(mut store) = crate::store::MessageStore::open(&db_path) {
+            let _ = crate::store::persist_threads(&mut store, &self.threads);
+        }
+        crate::chat::save_threads_cache_for(&self.user_uin, &self.threads);
+    }
+
+    /// Run a pending debounced persist once it is due (or now when `force`).
+    fn flush_persist_threads(&self, force: bool) {
+        let Some(due) = self.persist_due.get() else {
+            return;
+        };
+        if !force && std::time::Instant::now() < due {
+            return;
+        }
+        self.persist_due.set(None);
         if self.user_uin.is_empty() {
             return;
         }
@@ -3785,6 +3832,7 @@ impl ZaloGuiApp {
 
     /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
     fn reset_session_ui_after_logout(&mut self) {
+        self.persist_threads_now();
         self.is_logged_in = false;
         self.user_name.clear();
         self.user_uin.clear();
@@ -3983,6 +4031,9 @@ impl ZaloGuiApp {
                     // Refresh (đã login ĐÚNG cùng tài khoản) thì merge, KHÔNG clear —
                     // đổi sang tài khoản khác PHẢI clear sạch state cũ (#119).
                     let is_refresh = self.is_logged_in && self.user_uin == uin;
+                    if !is_refresh {
+                        self.persist_threads_now();
+                    }
                     self.is_logged_in = true;
                     self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
@@ -4500,6 +4551,8 @@ impl ZaloGuiApp {
                     self.status_msg = format!("⚠️ {reason} — đang thử lại…");
                 }
                 GuiEvent::LocalDataWiped => {
+                    // Never write the wiped list back.
+                    self.persist_due.set(None);
                     self.threads.clear();
                     self.unread_counts.clear();
                     self.reaction_unread_counts.clear();
@@ -4543,6 +4596,7 @@ impl ZaloGuiApp {
                     // Worker đã snapshot DB acc cũ trước khi switch — flush pending
                     // ở đây phòng trường hợp GUI còn draft treo chưa kịp lưu.
                     self.flush_group_note_pending();
+                    self.persist_threads_now();
                     self.is_logged_in = true;
                     self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
@@ -6350,6 +6404,108 @@ fn file_uri(path: &str) -> String {
 
 // Main eframe::App Implementation
 
+/// Coalescing window for thread-list persists (see `persist_threads_async`).
+const PERSIST_DEBOUNCE: Duration = Duration::from_millis(1500);
+
+/// Give idle RAM back to Windows while ZepLao sits in the background.
+///
+/// After [`mem_trim::IDLE_AFTER`] without a focused, visible frame, a watcher thread
+/// compacts the process heap and empties the working set once. Pages the app still needs
+/// fault back in from the standby list (cheap, no disk I/O) the next time they are touched,
+/// so only what is really used while in the background stays resident.
+#[cfg(windows)]
+mod mem_trim {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::Once;
+    use std::time::{Duration, Instant};
+
+    pub(super) const IDLE_AFTER: Duration = Duration::from_secs(20);
+    static LAST_FOREGROUND_MS: AtomicU64 = AtomicU64::new(0);
+    static TRIMMED: AtomicBool = AtomicBool::new(false);
+    static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    static WATCHER: Once = Once::new();
+
+    fn now_ms() -> u64 {
+        START.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
+
+    pub(super) fn note_frame(foreground: bool) {
+        if foreground {
+            LAST_FOREGROUND_MS.store(now_ms(), Ordering::Relaxed);
+            TRIMMED.store(false, Ordering::Relaxed);
+        }
+        WATCHER.call_once(|| {
+            let _ = std::thread::Builder::new()
+                .name("mem-trim".into())
+                .stack_size(64 * 1024)
+                .spawn(|| loop {
+                    std::thread::sleep(Duration::from_secs(5));
+                    let idle = now_ms().saturating_sub(LAST_FOREGROUND_MS.load(Ordering::Relaxed));
+                    if idle >= IDLE_AFTER.as_millis() as u64 && !TRIMMED.swap(true, Ordering::Relaxed) {
+                        trim_now();
+                    }
+                });
+        });
+    }
+
+    fn trim_now() {
+        use windows_sys::Win32::System::Memory::{GetProcessHeap, HeapCompact, SetProcessWorkingSetSizeEx};
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+        // SAFETY: plain Win32 calls on the current process' own heap / working set.
+        unsafe {
+            HeapCompact(GetProcessHeap(), 0);
+            SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+        }
+    }
+}
+
+/// Lightweight perf log: every 10 s, when the UI redrew more than ~8 frames/s or a frame
+/// took long, append fps + slowest frame + the top callers that asked for repaints to
+/// `sync_debug.log` (tag `perf:`). Costs a few atomic ops per frame.
+static PERF_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static PERF_MAX_FRAME_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static PERF_STATE: std::sync::Mutex<Option<(std::time::Instant, std::collections::HashMap<String, u32>)>> =
+    std::sync::Mutex::new(None);
+
+fn repaint_monitor_frame_time(d: Duration) {
+    PERF_MAX_FRAME_US.fetch_max(d.as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn repaint_monitor_record(ctx: &egui::Context) {
+    use std::sync::atomic::Ordering;
+    let frames = PERF_FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    let Ok(mut guard) = PERF_STATE.lock() else {
+        return;
+    };
+    let (start, causes) = guard.get_or_insert_with(|| (std::time::Instant::now(), Default::default()));
+    // Sample callers on a subset of frames to keep this cheap.
+    if frames % 4 == 0 {
+        for c in ctx.repaint_causes() {
+            let file = c.file.rsplit(['/', '\\']).next().unwrap_or(c.file);
+            *causes.entry(format!("{file}:{}", c.line)).or_default() += 1;
+        }
+    }
+    let elapsed = start.elapsed();
+    if elapsed < Duration::from_secs(10) {
+        return;
+    }
+    let fps = frames as f64 / elapsed.as_secs_f64();
+    let max_ms = PERF_MAX_FRAME_US.swap(0, Ordering::Relaxed) as f64 / 1000.0;
+    if fps > 8.0 || max_ms > 100.0 {
+        let mut top: Vec<_> = causes.iter().collect();
+        top.sort_by(|a, b| b.1.cmp(a.1));
+        let top: Vec<String> = top.iter().take(6).map(|(k, v)| format!("{k}×{v}")).collect();
+        let (focused, minimized) = ctx.input(|i| (i.focused, i.viewport().minimized.unwrap_or(false)));
+        crate::logger::log_sync(&format!(
+            "perf: {fps:.1} fps, khung chậm nhất {max_ms:.0}ms, focused={focused} minimized={minimized}, repaint từ: {}",
+            if top.is_empty() { "-".to_string() } else { top.join(", ") }
+        ));
+    }
+    PERF_FRAMES.store(0, Ordering::Relaxed);
+    *start = std::time::Instant::now();
+    causes.clear();
+}
+
 impl eframe::App for ZaloGuiApp {
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         let scroll_scale = self.settings.normalized_scroll_speed();
@@ -6363,8 +6519,21 @@ impl eframe::App for ZaloGuiApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        let frame_t0 = std::time::Instant::now();
+        repaint_monitor_record(ctx);
         self.update_voice_playback();
         self.update_frame(ctx, frame);
+        self.flush_persist_threads(false);
+        if let Some(due) = self.persist_due.get() {
+            ctx.request_repaint_after(due.saturating_duration_since(std::time::Instant::now()));
+        }
+        #[cfg(windows)]
+        {
+            let foreground = ctx.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false))
+                && !self.is_parked_in_windows_tray();
+            mem_trim::note_frame(foreground);
+        }
+        repaint_monitor_frame_time(frame_t0.elapsed());
         self.update_voice_playback();
         if !ctx.will_discard() && !self.is_parked_in_windows_tray() {
             self.color_emoji.paint(ctx);
@@ -6389,6 +6558,8 @@ impl eframe::App for ZaloGuiApp {
                 );
             }
         }
+        // A debounced persist would be lost to `process::exit`; write it synchronously.
+        self.persist_threads_now();
         #[cfg(windows)]
         drop(self.windows_tray.take());
         #[cfg(not(windows))]
@@ -7466,7 +7637,7 @@ impl ZaloGuiApp {
 
                     let card_w = (ui.available_width() - 32.0).clamp(240.0, 360.0);
                     let qr_box_side = (card_w - 8.0).min(268.0);
-                    let qr_img_side = (qr_box_side - 28.0).max(160.0);
+                    let qr_img_side = (qr_box_side - 24.0).max(160.0);
                     let pad_x = if card_w < 300.0 { 16.0 } else { 28.0 };
 
                     egui::Frame::none()
@@ -7552,14 +7723,30 @@ impl ZaloGuiApp {
                                 match self.login_tab {
                                     LoginTab::QrCode => {
                                         if let Some(tex) = &self.qr_texture {
-                                            egui::Frame::none()
-                                                .fill(Color32::WHITE)
-                                                .rounding(Rounding::same(12.0))
-                                                .stroke(Stroke::new(1.0_f32, pal.border))
-                                                .inner_margin(Margin::same(14.0))
-                                                .show(ui, |ui| {
-                                                    ui.image((tex.id(), Vec2::splat(qr_img_side)));
-                                                });
+                                            // Ô vuông cố định, ôm sát mã QR. Frame cũ bị kéo giãn
+                                            // theo bề ngang thẻ nên thừa khoảng trắng hai bên.
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                Vec2::splat(qr_box_side),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                Rounding::same(14.0),
+                                                Color32::WHITE,
+                                            );
+                                            let img_rect = egui::Rect::from_center_size(
+                                                rect.center(),
+                                                Vec2::splat(qr_img_side),
+                                            );
+                                            ui.painter().image(
+                                                tex.id(),
+                                                img_rect,
+                                                egui::Rect::from_min_max(
+                                                    egui::pos2(0.0, 0.0),
+                                                    egui::pos2(1.0, 1.0),
+                                                ),
+                                                Color32::WHITE,
+                                            );
                                         } else {
                                             let (rect, _) = ui.allocate_exact_size(
                                                 Vec2::splat(qr_box_side),
@@ -7819,6 +8006,7 @@ impl ZaloGuiApp {
         if !self.user_uin.is_empty() {
             self.pending_add_account_uin = Some(self.user_uin.clone());
         }
+        self.persist_threads_now();
         self.is_logged_in = false;
         self.user_name.clear();
         self.user_uin.clear();

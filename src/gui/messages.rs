@@ -468,27 +468,9 @@ pub(super) fn open_external_url_with_monitor(
 pub(super) fn pick_native_folder_dialog(title: &str) -> Option<std::path::PathBuf> {
     #[cfg(target_os = "windows")]
     {
-        // IFileDialog với FOS_PICKFOLDERS qua PowerShell (tránh COM-FFI tay):
-        // mở dialog chọn thư mục, in ra FullName khi OK.
-        let title_esc = title.replace('\'', "''");
-        let ps = format!(
-            "Add-Type -AssemblyName System.Windows.Forms; \
-             $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-             $d.Description = '{title_esc}'; $d.ShowNewFolderButton = $true; \
-             if ($d.ShowDialog() -eq 'OK') {{ $d.SelectedPath }}"
-        );
-        if let Ok(out) = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return Some(std::path::PathBuf::from(s));
-                }
-            }
-        }
-        None
+        super::attachments::win::pick_folder(title, None, 0)
+            .ok()
+            .flatten()
     }
     #[cfg(target_os = "macos")]
     {
@@ -547,10 +529,7 @@ pub(super) fn pick_native_folder_dialog_result(title: &str) -> FolderPick {
         None => {
             // Thiếu helper → launch fail có hướng dẫn; user bấm Cancel vẫn là Cancel.
             #[cfg(target_os = "windows")]
-            let missing = std::process::Command::new("powershell")
-                .args(["-NoProfile", "-Command", "exit 0"])
-                .output()
-                .is_err();
+            let missing = false;
             #[cfg(target_os = "macos")]
             let missing = std::process::Command::new("osascript")
                 .args(["-e", "return 1"])
@@ -570,7 +549,7 @@ pub(super) fn pick_native_folder_dialog_result(title: &str) -> FolderPick {
             #[cfg(target_os = "macos")]
             let hint = "Không mở được hộp chọn thư mục (osascript lỗi)";
             #[cfg(target_os = "windows")]
-            let hint = "Không mở được hộp chọn thư mục (thiếu PowerShell)";
+            let hint = "Không mở được hộp chọn thư mục";
             if missing {
                 return FolderPick::LaunchFailed(hint.into());
             }
@@ -578,6 +557,105 @@ pub(super) fn pick_native_folder_dialog_result(title: &str) -> FolderPick {
         }
     }
 }
+/// What a background folder pick is for, so the UI knows how to apply the result.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum FolderPickTarget {
+    DownloadDir,
+    StorageRoot,
+}
+
+/// Result of a background folder pick (and, for the storage root, the data move).
+pub(super) enum FolderPickDone {
+    Picked(FolderPickTarget, std::path::PathBuf),
+    Relocated(Result<std::path::PathBuf, String>),
+    Failed(String),
+}
+
+static FOLDER_PICK_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FOLDER_PICK_DONE: std::sync::Mutex<Option<FolderPickDone>> = std::sync::Mutex::new(None);
+
+/// True while a folder dialog (or the storage move after it) is still running.
+pub(super) fn folder_pick_busy() -> bool {
+    FOLDER_PICK_BUSY.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Open the folder dialog on its own thread so the UI never freezes. The dialog starts in
+/// `initial` and is modal to the current foreground (our) window. For `StorageRoot`, the
+/// media/cache move also runs on that thread. Poll with [`take_folder_pick_result`].
+pub(super) fn spawn_folder_pick(
+    ctx: &egui::Context,
+    target: FolderPickTarget,
+    title: &str,
+    initial: Option<std::path::PathBuf>,
+) {
+    if FOLDER_PICK_BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    let owner: isize = {
+        // SAFETY: plain query of the foreground window handle (ours: the user just clicked).
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() as isize }
+    };
+    let title = title.to_string();
+    let ctx = ctx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("folder-pick".into())
+        .spawn(move || {
+            let t0 = std::time::Instant::now();
+            #[cfg(target_os = "windows")]
+            let picked = super::attachments::win::pick_folder(&title, initial.as_deref(), owner);
+            #[cfg(not(target_os = "windows"))]
+            let picked = {
+                let _ = &initial;
+                match pick_native_folder_dialog_result(&title) {
+                    FolderPick::Picked(p) => Ok(Some(p)),
+                    FolderPick::Cancelled => Ok(None),
+                    FolderPick::LaunchFailed(e) => Err(e),
+                }
+            };
+            crate::logger::log_sync(&format!(
+                "folder_pick {target:?}: dialog đóng sau {}ms, kết quả={}",
+                t0.elapsed().as_millis(),
+                match &picked {
+                    Ok(Some(_)) => "chọn",
+                    Ok(None) => "huỷ",
+                    Err(_) => "lỗi",
+                }
+            ));
+            let done = match picked {
+                Ok(None) => None,
+                Err(e) => Some(FolderPickDone::Failed(e)),
+                Ok(Some(dir)) => Some(match target {
+                    FolderPickTarget::DownloadDir => FolderPickDone::Picked(target, dir),
+                    FolderPickTarget::StorageRoot => {
+                        let t1 = std::time::Instant::now();
+                        let r = crate::storage_manager::relocate_storage_root(&dir)
+                            .map(|()| dir);
+                        crate::logger::log_sync(&format!(
+                            "folder_pick StorageRoot: chuyển dữ liệu {} sau {}ms",
+                            if r.is_ok() { "OK" } else { "lỗi" },
+                            t1.elapsed().as_millis()
+                        ));
+                        FolderPickDone::Relocated(r)
+                    }
+                }),
+            };
+            if let Ok(mut g) = FOLDER_PICK_DONE.lock() {
+                *g = done;
+            }
+            FOLDER_PICK_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+            ctx.request_repaint();
+        });
+    if spawned.is_err() {
+        FOLDER_PICK_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Take the finished background folder pick, if any.
+pub(super) fn take_folder_pick_result() -> Option<FolderPickDone> {
+    FOLDER_PICK_DONE.lock().ok().and_then(|mut g| g.take())
+}
+
 /// Detect `Ctrl+V` or `Shift+Insert` reliably on Windows even when `egui-winit` swallows `Key::V`
 /// because the system clipboard contains an image instead of UTF-8 text.
 pub(super) fn is_clipboard_paste_triggered(ctx: &egui::Context) -> bool {

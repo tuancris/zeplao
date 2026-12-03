@@ -3,6 +3,25 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.4] - 2026-12-03
+
+### Performance
+
+- **Much lower RAM:** about 60–75 MB in active use and about 10 MB in the background on Windows 11 (previously 200–280 MB with one account).
+- Chat-list saves are batched (at most once every 1.5 s) instead of cloning and rewriting the whole list on every event; pending changes are flushed on logout, account switch and exit.
+- Windows Segment Heap enabled via the application manifest.
+- Memory is trimmed after ~20 s in the background (minimized, in the tray or unfocused).
+- Image and avatar cache limit reduced from 64 MB to 32 MB.
+- Idle CPU usage is now close to 0%. Added `perf:` log lines that report when the UI redraws more often than expected.
+- Notification sounds play in-process instead of spawning PowerShell (~60 MB per sound).
+
+### Fixed
+
+- **Choosing a folder** opens the native Explorer folder picker instantly (it used to start PowerShell and freeze the app for up to a minute), opens at the current folder, and no longer flashes white.
+- Moving the data folder runs in the background without freezing the UI.
+- **Downloaded files** now go to **Settings → General → Download folder** (default `Downloads\Zalo Received Files`, like Zalo PC) instead of `Documents\media\<account id>\files`.
+- QR login card: square frame that hugs the code, with less white border.
+
 ## [1.1.0] - 2026-12-03
 
 First public release of ZepLao, built on and extending

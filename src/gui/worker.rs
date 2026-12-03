@@ -811,7 +811,9 @@ fn build_qr_color_image(q: &crate::qr::QrLogin) -> Option<egui::ColorImage> {
     if let Some(payload) = q.payload() {
         if let Ok(code) = qrcode::QrCode::new(payload.as_bytes()) {
             let w = code.width();
-            let quiet_zone = 4;
+            // Ô trắng bo góc bên GUI đã có ~12px lề; ảnh chỉ cần thêm 1 module
+            // (tổng ~3 module) là điện thoại vẫn quét tốt mà không thừa viền trắng.
+            let quiet_zone = 1;
             let total_w = w + quiet_zone * 2;
             let mut pixels = Vec::with_capacity(total_w * total_w * 4);
             for y in 0..total_w {
@@ -6153,7 +6155,7 @@ async fn apply_github_release_update(
 }
 
 /// Download a Zalo file attachment (`share.file` / `chat.file` / `/renewMedia`) and save it
-/// inside `download_dir/<account_uin>` using the sender's original filename instead of
+/// directly inside `download_dir` using the sender's original filename instead of
 /// `renewMedia.doc` (#74).
 async fn download_attachment_with_original_name(
     client: &reqwest::Client,
@@ -6176,11 +6178,18 @@ async fn download_attachment_with_original_name(
         .await
         .map_err(|e| format!("Lỗi đọc dữ liệu tập tin: {e}"))?;
 
-    let _ = download_dir;
-    let category = crate::storage_manager::MediaCategory::from_filename(&clean_name);
-    let target_dir = crate::storage_manager::ensure_media_category_dir(account_uin, category);
+    // Save where the user asked (Cài đặt chung → Thư mục lưu file, default
+    // `Downloads\Zalo Received Files` like Zalo PC), not under `media/<uin>/files`.
+    let _ = account_uin;
+    let target_dir = if download_dir.trim().is_empty() {
+        crate::account_manager::os_downloads_dir().join("Zalo Received Files")
+    } else {
+        std::path::PathBuf::from(download_dir.trim())
+    };
 
     tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&target_dir)
+            .map_err(|e| format!("Không tạo được thư mục {}: {e}", target_dir.display()))?;
         crate::storage_manager::write_unique_file_atomic(&target_dir, &clean_name, &bytes)
     })
     .await

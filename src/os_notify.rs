@@ -218,21 +218,16 @@ pub fn play_notification_sound() {
 
     #[cfg(target_os = "windows")]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-Command",
-                "[System.Media.SystemSounds]::Asterisk.Play();",
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn();
+        // Same system "Asterisk" sound, played in-process: spawning PowerShell + .NET for
+        // every incoming message cost ~60 MB and a CPU spike each time.
+        // SAFETY: MessageBeep has no pointer arguments and is safe to call from any thread.
+        #[link(name = "user32")]
+        extern "system" {
+            fn MessageBeep(u_type: u32) -> i32;
+        }
+        const MB_ICONASTERISK: u32 = 0x40;
+        unsafe {
+            MessageBeep(MB_ICONASTERISK);
+        }
     }
 }

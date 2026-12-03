@@ -370,7 +370,9 @@ fn pick_native_files(images_only: bool, multi: bool) -> Vec<PathBuf> {
 /// Win32 folder browser; `None` on cancel.
 #[cfg(target_os = "windows")]
 fn pick_native_folder() -> Option<PathBuf> {
-    win::browse_for_folder()
+    win::pick_folder("Chọn thư mục để gửi qua Zalo", None, 0)
+        .ok()
+        .flatten()
 }
 
 /// AppleScript `choose file`, optionally multi-select and image-only. Empty on cancel.
@@ -557,18 +559,6 @@ pub(super) mod win {
         flags_ex: u32,
     }
 
-    #[repr(C)]
-    struct BrowseInfoW {
-        hwnd_owner: *mut c_void,
-        pidl_root: *const c_void,
-        psz_display_name: *mut u16,
-        lpsz_title: *const u16,
-        ul_flags: u32,
-        lpfn: *const c_void,
-        l_param: isize,
-        i_image: i32,
-    }
-
     #[link(name = "comdlg32")]
     extern "system" {
         fn GetOpenFileNameW(lpofn: *mut OpenFileNameW) -> i32;
@@ -576,8 +566,6 @@ pub(super) mod win {
     }
     #[link(name = "shell32")]
     extern "system" {
-        fn SHBrowseForFolderW(lpbi: *mut BrowseInfoW) -> *mut c_void;
-        fn SHGetPathFromIDListW(pidl: *const c_void, psz_path: *mut u16) -> i32;
         fn DragQueryFileW(h_drop: *mut c_void, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
     }
     #[link(name = "ole32")]
@@ -665,46 +653,192 @@ pub(super) mod win {
         super::parse_multiselect_buffer(&file_buf)
     }
 
-    /// Show `SHBrowseForFolderW` with COM initialised for this thread; `None` on cancel.
-    pub(super) fn browse_for_folder() -> Option<PathBuf> {
-        const COINIT_APARTMENTTHREADED: u32 = 0x2;
-        const BIF_RETURNONLYFSDIRS: u32 = 0x0001;
-        const BIF_NEWDIALOGSTYLE: u32 = 0x0040;
-        const MAX_PATH_CHARS: usize = 260;
+    #[repr(C)]
+    struct Guid {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+    const CLSID_FILE_OPEN_DIALOG: Guid = Guid {
+        data1: 0xDC1C_5A9C,
+        data2: 0xE88A,
+        data3: 0x4DDE,
+        data4: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7],
+    };
+    const IID_IFILE_OPEN_DIALOG: Guid = Guid {
+        data1: 0xD57C_7288,
+        data2: 0xD4AD,
+        data3: 0x4768,
+        data4: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60],
+    };
+    const IID_ISHELL_ITEM: Guid = Guid {
+        data1: 0x4382_6D1E,
+        data2: 0xE718,
+        data3: 0x42EE,
+        data4: [0xBC, 0x55, 0xA1, 0xE2, 0x61, 0xC3, 0x7B, 0xFE],
+    };
 
-        // SAFETY: COM is initialised on this blocking worker thread and balanced below;
-        // the PIDL is freed with CoTaskMemFree as SHBrowseForFolderW requires.
+    type Hr = i32;
+    type ComFn = unsafe extern "system" fn(*mut c_void) -> u32;
+
+    /// `IFileOpenDialog` vtable up to the methods we call (IUnknown -> IModalWindow -> IFileDialog).
+    #[repr(C)]
+    struct FileDialogVtbl {
+        query_interface: *const c_void,
+        add_ref: *const c_void,
+        release: ComFn,
+        show: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Hr,
+        set_file_types: *const c_void,
+        set_file_type_index: *const c_void,
+        get_file_type_index: *const c_void,
+        advise: *const c_void,
+        unadvise: *const c_void,
+        set_options: unsafe extern "system" fn(*mut c_void, u32) -> Hr,
+        get_options: unsafe extern "system" fn(*mut c_void, *mut u32) -> Hr,
+        set_default_folder: *const c_void,
+        set_folder: unsafe extern "system" fn(*mut c_void, *mut c_void) -> Hr,
+        get_folder: *const c_void,
+        get_current_selection: *const c_void,
+        set_file_name: *const c_void,
+        get_file_name: *const c_void,
+        set_title: unsafe extern "system" fn(*mut c_void, *const u16) -> Hr,
+        set_ok_button_label: *const c_void,
+        set_file_name_label: *const c_void,
+        get_result: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> Hr,
+    }
+
+    #[repr(C)]
+    struct ShellItemVtbl {
+        query_interface: *const c_void,
+        add_ref: *const c_void,
+        release: ComFn,
+        bind_to_handler: *const c_void,
+        get_parent: *const c_void,
+        get_display_name: unsafe extern "system" fn(*mut c_void, u32, *mut *mut u16) -> Hr,
+    }
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoCreateInstance(
+            rclsid: *const Guid,
+            outer: *mut c_void,
+            cls_context: u32,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> Hr;
+    }
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHCreateItemFromParsingName(
+            path: *const u16,
+            pbc: *mut c_void,
+            riid: *const Guid,
+            ppv: *mut *mut c_void,
+        ) -> Hr;
+    }
+
+    /// SAFETY: `obj` must be a live COM interface pointer whose vtable layout starts like `T`.
+    unsafe fn vtbl<'a, T>(obj: *mut c_void) -> &'a T {
+        &**(obj as *mut *const T)
+    }
+
+    /// Modern Explorer-style folder picker (`IFileOpenDialog` + `FOS_PICKFOLDERS`), opened at
+    /// `initial` when it exists and owned by `owner` (HWND as isize, 0 = none).
+    /// `Ok(None)` on cancel, `Err` when the dialog itself could not be created.
+    pub(in crate::gui) fn pick_folder(
+        title: &str,
+        initial: Option<&std::path::Path>,
+        owner: isize,
+    ) -> Result<Option<PathBuf>, String> {
+        const COINIT_APARTMENTTHREADED: u32 = 0x2;
+        const CLSCTX_INPROC_SERVER: u32 = 0x1;
+        const FOS_NOCHANGEDIR: u32 = 0x8;
+        const FOS_PICKFOLDERS: u32 = 0x20;
+        const FOS_FORCEFILESYSTEM: u32 = 0x40;
+        const FOS_PATHMUSTEXIST: u32 = 0x800;
+        const SIGDN_FILESYSPATH: u32 = 0x8005_8000;
+        const HR_CANCELLED: Hr = 0x8007_04C7_u32 as i32;
+
+        // SAFETY: standard COM usage on this thread; every interface obtained is released
+        // exactly once and the CoTaskMem string is freed with CoTaskMemFree.
         unsafe {
-            let hr = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
-            let com_ready = hr >= 0;
-            let title = wide("Chọn thư mục");
-            let mut display = vec![0u16; MAX_PATH_CHARS];
-            let mut bi = BrowseInfoW {
-                hwnd_owner: std::ptr::null_mut(),
-                pidl_root: std::ptr::null(),
-                psz_display_name: display.as_mut_ptr(),
-                lpsz_title: title.as_ptr(),
-                ul_flags: BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE,
-                lpfn: std::ptr::null(),
-                l_param: 0,
-                i_image: 0,
-            };
-            let pidl = SHBrowseForFolderW(&mut bi);
-            let mut result = None;
-            if !pidl.is_null() {
-                let mut path_buf = vec![0u16; MAX_PATH_CHARS];
-                if SHGetPathFromIDListW(pidl, path_buf.as_mut_ptr()) != 0 {
-                    let end = path_buf
-                        .iter()
-                        .position(|&c| c == 0)
-                        .unwrap_or(path_buf.len());
-                    if end > 0 {
-                        result = Some(PathBuf::from(String::from_utf16_lossy(&path_buf[..end])));
+            let init = CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED);
+            let com_owned = init >= 0;
+            let result = (|| {
+                let mut dlg: *mut c_void = std::ptr::null_mut();
+                let hr = CoCreateInstance(
+                    &CLSID_FILE_OPEN_DIALOG,
+                    std::ptr::null_mut(),
+                    CLSCTX_INPROC_SERVER,
+                    &IID_IFILE_OPEN_DIALOG,
+                    &mut dlg,
+                );
+                if hr < 0 || dlg.is_null() {
+                    return Err(format!(
+                        "Không tạo được hộp chọn thư mục (0x{:08X})",
+                        hr as u32
+                    ));
+                }
+                let v = vtbl::<FileDialogVtbl>(dlg);
+                let mut opts = 0u32;
+                (v.get_options)(dlg, &mut opts);
+                (v.set_options)(
+                    dlg,
+                    opts | FOS_PICKFOLDERS
+                        | FOS_FORCEFILESYSTEM
+                        | FOS_PATHMUSTEXIST
+                        | FOS_NOCHANGEDIR,
+                );
+                let title_w = wide(title);
+                (v.set_title)(dlg, title_w.as_ptr());
+                if let Some(dir) = initial.filter(|d| d.is_dir()) {
+                    let dir_w = wide(&dir.display().to_string());
+                    let mut item: *mut c_void = std::ptr::null_mut();
+                    if SHCreateItemFromParsingName(
+                        dir_w.as_ptr(),
+                        std::ptr::null_mut(),
+                        &IID_ISHELL_ITEM,
+                        &mut item,
+                    ) >= 0
+                        && !item.is_null()
+                    {
+                        (v.set_folder)(dlg, item);
+                        (vtbl::<ShellItemVtbl>(item).release)(item);
                     }
                 }
-                CoTaskMemFree(pidl);
-            }
-            if com_ready {
+                let hr = (v.show)(dlg, owner as *mut c_void);
+                let mut out = Ok(None);
+                if hr == HR_CANCELLED {
+                    // User pressed Cancel / closed the dialog.
+                } else if hr < 0 {
+                    out = Err(format!("Hộp chọn thư mục lỗi (0x{:08X})", hr as u32));
+                } else {
+                    let mut item: *mut c_void = std::ptr::null_mut();
+                    if (v.get_result)(dlg, &mut item) >= 0 && !item.is_null() {
+                        let iv = vtbl::<ShellItemVtbl>(item);
+                        let mut psz: *mut u16 = std::ptr::null_mut();
+                        if (iv.get_display_name)(item, SIGDN_FILESYSPATH, &mut psz) >= 0
+                            && !psz.is_null()
+                        {
+                            let mut len = 0usize;
+                            while *psz.add(len) != 0 {
+                                len += 1;
+                            }
+                            let s =
+                                String::from_utf16_lossy(std::slice::from_raw_parts(psz, len));
+                            CoTaskMemFree(psz as *mut c_void);
+                            if !s.is_empty() {
+                                out = Ok(Some(PathBuf::from(s)));
+                            }
+                        }
+                        (iv.release)(item);
+                    }
+                }
+                (v.release)(dlg);
+                out
+            })();
+            if com_owned {
                 CoUninitialize();
             }
             result

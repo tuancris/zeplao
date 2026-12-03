@@ -5146,8 +5146,35 @@ impl ZaloGuiApp {
             }
         }
         if pick_dl_dir {
-            match pick_native_folder_dialog_result("Chọn thư mục lưu file tải về") {
-                FolderPick::Picked(dir_path) => {
+            let current = std::path::PathBuf::from(&self.settings.download_dir);
+            let initial = if current.is_dir() {
+                Some(current)
+            } else {
+                current.parent().map(|p| p.to_path_buf())
+            };
+            super::messages::spawn_folder_pick(
+                ctx,
+                super::messages::FolderPickTarget::DownloadDir,
+                "Chọn thư mục lưu file tải về",
+                initial,
+            );
+        }
+        if open_dl_dir {
+            let p = std::path::PathBuf::from(&self.settings.download_dir);
+            crate::storage_manager::open_in_file_manager(&p);
+        }
+        if pick_storage_root {
+            super::messages::spawn_folder_pick(
+                ctx,
+                super::messages::FolderPickTarget::StorageRoot,
+                "Chọn vị trí lưu trữ dữ liệu ZepLao (Media & Bộ nhớ đệm)",
+                Some(crate::storage_manager::storage_root()),
+            );
+        }
+        if let Some(done) = super::messages::take_folder_pick_result() {
+            use super::messages::{FolderPickDone, FolderPickTarget};
+            match done {
+                FolderPickDone::Picked(FolderPickTarget::DownloadDir, dir_path) => {
                     self.settings.download_dir = dir_path.display().to_string();
                     self.settings.save();
                     self.show_toast(format!(
@@ -5155,32 +5182,19 @@ impl ZaloGuiApp {
                         self.settings.download_dir
                     ));
                 }
-                FolderPick::LaunchFailed(e) => self.show_toast(format!("⚠️ {e}")),
-                FolderPick::Cancelled => {}
-            }
-        }
-        if open_dl_dir {
-            let p = std::path::PathBuf::from(&self.settings.download_dir);
-            crate::storage_manager::open_in_file_manager(&p);
-        }
-        if pick_storage_root {
-            match pick_native_folder_dialog_result("Chọn vị trí lưu trữ dữ liệu Zalo (Media & Bộ nhớ đệm)") {
-                FolderPick::Picked(dir_path) => {
-                    match crate::storage_manager::relocate_storage_root(&dir_path) {
-                        Ok(()) => {
-                            self.settings.storage_root = dir_path.display().to_string();
-                            self.settings.save();
-                            crate::storage_manager::trigger_scan();
-                            self.show_toast(format!(
-                                "✅ Đã chuyển vị trí lưu trữ sang: {}",
-                                dir_path.display()
-                            ));
-                        }
-                        Err(e) => self.show_toast(format!("⚠️ {e}")),
-                    }
+                FolderPickDone::Picked(FolderPickTarget::StorageRoot, _) => {}
+                FolderPickDone::Relocated(Ok(dir_path)) => {
+                    self.settings.storage_root = dir_path.display().to_string();
+                    self.settings.save();
+                    crate::storage_manager::trigger_scan();
+                    self.show_toast(format!(
+                        "✅ Đã chuyển vị trí lưu trữ sang: {}",
+                        dir_path.display()
+                    ));
                 }
-                FolderPick::LaunchFailed(e) => self.show_toast(format!("⚠️ {e}")),
-                FolderPick::Cancelled => {}
+                FolderPickDone::Relocated(Err(e)) | FolderPickDone::Failed(e) => {
+                    self.show_toast(format!("⚠️ {e}"))
+                }
             }
         }
         if clear_cache_now {
@@ -9330,6 +9344,7 @@ impl ZaloGuiApp {
             // Lưu note pending và snapshot tài khoản hiện tại trước khi xóa session gốc (#80, #130)
             // để màn hình đăng nhập có thể đăng nhập lại 1-click mà không cần quét lại QR.
             self.flush_group_note_pending();
+            self.persist_threads_now();
             if !self.user_uin.is_empty() {
                 let _ = crate::account_manager::save_current_account_snapshot(&self.user_uin);
             }
