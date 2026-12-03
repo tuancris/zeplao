@@ -223,3 +223,82 @@ fn v2_confirmation_preserves_session_id_for_worker_routing() {
         }]
     );
 }
+
+/// Payload `cmd 590` phải khớp từng trường với `requestSync()` của Zalo PC 26.11.20
+/// (đọc từ log `shared-worker` của một lần đồng bộ thành công).
+#[test]
+fn v2_request_payload_matches_zalo_pc_requestsync() {
+    use zalo_rust::chat::{build_sync_v2_request, SyncV2Query, SYNC_V2_MAX_TS, SYNC_V2_NO_LIMIT};
+    use zalo_rust::history_sync::{SyncV2Keys, V2Kind};
+
+    let keys = SyncV2Keys {
+        ik_pub: "IK".into(),
+        ik_priv: String::new(),
+        ek_pub: "EK".into(),
+        ek_priv: String::new(),
+    };
+    let conv = build_sync_v2_request(
+        "PC-NAME",
+        "S".repeat(32).as_str(),
+        &keys,
+        "TEMPKEY",
+        V2Kind::Conversation,
+        0,
+        &[SyncV2Query { partition: String::new(), from: 0, to: SYNC_V2_MAX_TS, limit: SYNC_V2_NO_LIMIT }],
+        0,
+    );
+    assert_eq!(
+        conv,
+        json!({
+            "syncId": "S".repeat(32),
+            "syncType": 0,
+            "ek": "EK",
+            "ik": "IK",
+            "toDevice": 0,
+            "tempKey": "TEMPKEY",
+            "deviceName": "PC-NAME",
+            "req": {
+                "type": "conversation",
+                "priority": 0,
+                "queries": [{"partition": "", "from": 0, "to": 9_007_199_254_740_991_i64, "limit": 2_147_483_647}],
+                "batchSize": 2000
+            },
+            "ver": 1,
+            "ussidx": 0
+        })
+    );
+
+    let msgs: Vec<SyncV2Query> = (0..30)
+        .map(|i| SyncV2Query {
+            partition: format!("oneone/P{i}"),
+            from: 0,
+            to: 1_796_282_307_999,
+            limit: SYNC_V2_NO_LIMIT,
+        })
+        .collect();
+    let all = build_sync_v2_request("PC", "x", &keys, "", V2Kind::Message, 2, &msgs, 5);
+    assert_eq!(all["req"]["type"], json!("message"));
+    assert_eq!(all["req"]["priority"], json!(2));
+    assert_eq!(all["req"]["queries"].as_array().unwrap().len(), 30);
+    assert_eq!(all["req"]["queries"][0]["limit"], json!(2_147_483_647));
+    assert_eq!(all["req"]["queries"][0]["to"], json!(1_796_282_307_999_i64));
+    assert_eq!(all["tempKey"], json!(""));
+    assert_eq!(all["ussidx"], json!(5));
+    // Zalo PC giữ mỗi yêu cầu nhỏ (30 hội thoại); gói 498 hội thoại từng bị máy chủ bỏ qua.
+    assert!(all.to_string().len() < 4_000);
+}
+
+#[test]
+fn v2_status_active_is_routed_to_its_session() {
+    let payload = json!({
+        "content": {
+            "act_type": "transfer_sync2",
+            "act": "transfer_status",
+            "data": {"syncId": "synthetic-active", "fromDevice": 0, "status": 1}
+        }
+    });
+    assert_eq!(
+        extract_mobile_sync_controls(&payload),
+        vec![MobileSyncControlEvent::SyncV2MobileActive { sync_id: "synthetic-active".into() }]
+    );
+}

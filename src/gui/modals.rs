@@ -2667,6 +2667,23 @@ impl ZaloGuiApp {
                                                         {
                                                             trigger_phone_sync = true;
                                                         }
+                                                        ui.add_space(4.0);
+                                                        ui.label(
+                                                            RichText::new(
+                                                                "Lần đầu app lấy toàn bộ lịch sử. Các lần sau chỉ lấy phần còn thiếu (lúc tắt app, mất mạng, hoặc phần lần trước lỗi), giống Zalo PC.",
+                                                            )
+                                                            .color(pal.text_secondary)
+                                                            .size(11.8),
+                                                        );
+                                                        ui.add_space(4.0);
+                                                        if settings_btn_secondary(ui, "Đồng bộ lại toàn bộ", pal)
+                                                            .on_hover_text("Xin lại toàn bộ lịch sử từ điện thoại (mất vài phút).")
+                                                            .clicked()
+                                                        {
+                                                            crate::history_sync::FORCE_FULL_PHONE_SYNC
+                                                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                                                            trigger_phone_sync = true;
+                                                        }
                                                         if !self.phone_sync_status.is_empty() {
                                                             ui.add_space(6.0);
                                                             ui.label(
@@ -5098,7 +5115,7 @@ impl ZaloGuiApp {
         }
         if trigger_phone_sync {
             self.phone_sync_progress = 0.05;
-            self.phone_sync_status = "📲 Đang gửi yêu cầu đồng bộ tin nhắn tới điện thoại…".into();
+            self.phone_sync_status = "Đang chuẩn bị hội thoại để đồng bộ từ điện thoại…".into();
             let threads = self.threads.clone();
             if let Some(tx) = WORKER_TX.get() {
                 let _ = tx.send(WorkerCmd::SyncPhoneMessages {

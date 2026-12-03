@@ -849,11 +849,23 @@ impl ZprotoHost {
         // Ưu tiên bản trong Zalo PC đang cài (mới nhất), sau đó mới tới bản đã chép
         // vào thư mục dữ liệu ZepLao. Lần nào đọc được từ Zalo PC cũng chép lại một bản
         // để gỡ/cập nhật Zalo PC xong vẫn đồng bộ được.
+        // Mỗi gói đồng bộ đều nạp module: giữ bytes trong RAM (287 KB) để không phải mở
+        // `app.asar` 160 MB, đọc chỉ mục và so bản sao trên đĩa cho từng gói.
+        static LOADED_BYTES: Mutex<Option<std::sync::Arc<Vec<u8>>>> = Mutex::new(None);
+        if let Some(bytes) = LOADED_BYTES.lock().ok().and_then(|g| g.clone()) {
+            return Self::load_from_bytes(&bytes);
+        }
+        let remember = |bytes: &[u8]| {
+            if let Ok(mut g) = LOADED_BYTES.lock() {
+                *g = Some(std::sync::Arc::new(bytes.to_vec()));
+            }
+        };
         if std::env::var_os("CTDOZLITE_ZPROTO_WASM").is_none() {
             if let Some((origin, bytes)) = find_wasm_in_zalo_asar() {
                 crate::logger::log_sync(&format!("libzproto WASM từ {origin}"));
                 let host = Self::load_from_bytes(&bytes)?;
                 cache_wasm_copy(&bytes);
+                remember(&bytes);
                 return Ok(host);
             }
         }
@@ -863,6 +875,7 @@ impl ZprotoHost {
             if !path.starts_with(WASM_DATA_SUBDIR) {
                 cache_wasm_copy(&bytes);
             }
+            remember(&bytes);
             return Ok(host);
         }
         let data_hint = std::env::current_dir()

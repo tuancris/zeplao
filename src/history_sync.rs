@@ -31,6 +31,8 @@ pub static PHONE_SYNC_CANCEL: AtomicBool = AtomicBool::new(false);
 /// True while a phone message sync (`sync_phone_messages`) is active (#68).
 pub static PHONE_SYNC_RUNNING: AtomicBool = AtomicBool::new(false);
 pub(crate) static PHONE_SYNC_V1_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Nút "Đồng bộ lại toàn bộ": lần bấm kế tiếp xin toàn bộ lịch sử thay vì chỉ phần thiếu.
+pub static FORCE_FULL_PHONE_SYNC: AtomicBool = AtomicBool::new(false);
 
 struct PhoneSyncV1Request;
 
@@ -340,57 +342,637 @@ where
     Ok((report.added, report.active_threads))
 }
 
-/// Open a Sync V2 session and dispatch the request over WebSocket (cmd 590) or HTTP (cmd 12888).
-async fn start_sync_v2_session(s: &Session, partitions: &[String]) -> Option<String> {
-    match chat::wake_phone_sync_v2(s).await {
-        Ok(sync_id) => match chat::send_sync_v2_request_with_queries(s, &sync_id, partitions) {
-            Ok(true) => Some(sync_id),
-            Ok(false) => {
-                let req_id = format!("req_12888_{}", crate::login::unix_now());
-                match chat::build_sync_v2_payload(s, &sync_id, partitions) {
-                    Ok(payload) => match chat::request_phone_sync_v2_http(s, &req_id, &payload).await {
-                        Ok(resp)
-                            if resp.get("error_code").and_then(serde_json::Value::as_i64)
-                                == Some(0) =>
-                        {
-                            crate::logger::log_sync(
-                                "V2 WS chưa mở -> gửi HTTP cmd 12888 thành công",
-                            );
-                            Some(sync_id)
-                        }
-                        Ok(resp) => {
-                            set_active_v2_sync_id(None);
-                            let code = resp.get("error_code").and_then(serde_json::Value::as_i64);
-                            crate::logger::log_sync(&format!("V2 HTTP request rejected: code={code:?}"));
-                            None
-                        }
-                        Err(e) => {
-                            set_active_v2_sync_id(None);
-                            crate::logger::log_sync(&format!(
-                                "V2 WS chưa mở & HTTP cmd 12888 FAIL: {e}"
-                            ));
-                            None
-                        }
-                    },
-                    Err(e) => {
-                        set_active_v2_sync_id(None);
-                        crate::logger::log_sync(&format!("V2 build payload HTTP 12888 FAIL: {e}"));
-                        None
-                    }
-                }
-            }
-            Err(e) => {
-                set_active_v2_sync_id(None);
-                crate::logger::log_sync(&format!("V2 tạo gói cmd 590 FAIL: {e}"));
-                None
-            }
-        },
-        Err(e) => {
-            set_active_v2_sync_id(None);
-            crate::logger::log_sync(&format!("V2 mở session FAIL: {e}"));
-            None
+/// Kết quả bước đồng bộ điện thoại qua Sync V2.
+enum V2Outcome {
+    /// Đã chạy hết các phiên (thành công toàn bộ hoặc một phần).
+    Finished,
+    /// Người dùng bấm Dừng.
+    Cancelled,
+    /// Người dùng từ chối trên điện thoại.
+    Rejected,
+    /// Không mở được Sync V2 hoặc điện thoại không phản hồi → thử V1.
+    NotStarted(String),
+}
+
+/// Số hội thoại mỗi phiên "tất cả tin nhắn" — Zalo PC 26.11.20 chia đúng 30 hội thoại/phiên.
+const V2_CONVS_PER_SESSION: usize = 30;
+/// Số hội thoại mới nhất lấy trước (`maxNumberOfConv.recentMessages`).
+const V2_RECENT_CONVS: usize = 10;
+/// Số tin mỗi hội thoại ở bước lấy trước (`maxNumberOfMsgPerConv.recentMessages`).
+const V2_RECENT_LIMIT: i64 = 100;
+/// `priority` Zalo PC dùng cho hội thoại (0) và cho bước lấy toàn bộ tin (2, `Mge.g`).
+const V2_PRIORITY_RECENT: u8 = 0;
+const V2_PRIORITY_ALL: u8 = 2;
+/// Chờ điện thoại phản hồi phiên đầu tiên trước khi chuyển sang V1.
+const V2_FIRST_RESPONSE_WAIT: Duration = Duration::from_secs(45);
+/// `connectTimeout` của Zalo PC: chờ người dùng bấm xác nhận trên điện thoại tối đa 15 phút.
+const V2_CONFIRM_WAIT: Duration = Duration::from_secs(900);
+/// Không có gói/ trạng thái nào từ điện thoại trong khoảng này thì dừng chờ.
+const V2_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+/// Điện thoại im ngần này thì gửi `cmd 592` đánh thức (một lần mỗi phiên).
+const V2_WAKEUP_AFTER: Duration = Duration::from_secs(40);
+/// Giới hạn tổng thời gian chờ tin nhắn.
+const V2_TOTAL_WAIT: Duration = Duration::from_secs(45 * 60);
+
+/// Mốc thời gian (ms) tin cuối của hội thoại — Zalo PC dùng làm `to` của từng query.
+fn thread_last_ts_ms(t: &Thread) -> i64 {
+    let mut ts = t.presentation.last_message_ts;
+    for m in &t.messages {
+        ts = ts.max(m.ts);
+    }
+    if ts > 0 && ts < 100_000_000_000 {
+        ts *= 1000;
+    }
+    ts
+}
+
+/// Mã hội thoại không tiền tố nhóm (`g123`/`group_123` → `123`) để so khớp.
+fn bare_thread_id(tid: &str) -> &str {
+    tid.trim_start_matches("group_").trim_start_matches('g')
+}
+
+/// Kế hoạch một lần đồng bộ điện thoại (như `syncType` của Zalo PC).
+#[derive(Debug, Default, Clone)]
+pub(crate) struct SyncPlan {
+    /// `FULL`: xin toàn bộ lịch sử mọi hội thoại.
+    pub(crate) full: bool,
+    /// `INCREMENTAL`: hội thoại cần xin → mốc `from` (ms). Hội thoại không có ở đây bị bỏ qua.
+    pub(crate) from_by_thread: std::collections::HashMap<String, i64>,
+    /// Các khoảng thiếu đưa vào lần này.
+    pub(crate) gaps_used: Vec<crate::sync_state::Gap>,
+}
+
+impl SyncPlan {
+    fn from_for(&self, tid: &str) -> i64 {
+        if self.full {
+            return 0;
+        }
+        self.from_by_thread
+            .get(tid)
+            .or_else(|| self.from_by_thread.get(bare_thread_id(tid)))
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// Sắp các partition theo tin cuối mới nhất trước (như danh sách hội thoại `DESC` của Zalo PC).
+/// Trả về `(thread_id, query)`; `from` lấy theo kế hoạch (0 khi đồng bộ toàn bộ).
+fn order_partitions_by_recency(
+    threads: &[Thread],
+    resolved: &[(String, String)],
+    plan: &SyncPlan,
+) -> Vec<(String, chat::SyncV2Query)> {
+    let mut items: Vec<(i64, String, chat::SyncV2Query)> = resolved
+        .iter()
+        .map(|(partition, tid)| {
+            let bare = bare_thread_id(tid);
+            let ts = threads
+                .iter()
+                .find(|t| t.id == *tid || bare_thread_id(&t.id) == bare)
+                .map(thread_last_ts_ms)
+                .unwrap_or(0);
+            let to = if ts > 0 { ts } else { chat::SYNC_V2_MAX_TS };
+            let from = plan.from_for(tid).min(to);
+            (
+                ts,
+                tid.clone(),
+                chat::SyncV2Query {
+                    partition: partition.clone(),
+                    from,
+                    to,
+                    limit: chat::SYNC_V2_NO_LIMIT,
+                },
+            )
+        })
+        .collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0));
+    items.into_iter().map(|(_, tid, q)| (tid, q)).collect()
+}
+
+/// Gửi `cmd 590` cho một phiên; thử lại 1 lần nếu máy chủ không trả lời (như `withRetry`).
+async fn request_v2_with_retry(
+    s: &Session,
+    kind: V2Kind,
+    priority: u8,
+    queries: &[chat::SyncV2Query],
+    temp_key: &str,
+    ussidx: &mut u32,
+) -> Result<String> {
+    let mut last_err = None;
+    for _ in 0..2 {
+        let idx = *ussidx;
+        *ussidx += 1;
+        match chat::request_sync_v2_session(s, kind, priority, queries, temp_key, idx).await {
+            Ok(id) => return Ok(id),
+            Err(e) => last_err = Some(e),
         }
     }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("không gửi được yêu cầu đồng bộ")))
+}
+
+/// Đồng bộ tin nhắn từ điện thoại qua Sync V2, theo đúng trình tự Zalo PC 26.11.20
+/// (đọc từ log `shared-worker` của một lần đồng bộ thành công):
+///
+/// 1. Phiên `conversation` (1 query, `limit 2147483647`, `priority 0`, kèm `tempKey`, `ussidx 0`).
+///    Điện thoại xác nhận (hoặc tự xác nhận) ở phiên này.
+/// 2. Phiên lấy trước 100 tin của 10 hội thoại mới nhất (`priority 0`).
+/// 3. Các phiên lấy toàn bộ tin, mỗi phiên 30 hội thoại (`priority 2`, `limit 2147483647`,
+///    `to` = mốc tin cuối của từng hội thoại).
+///
+/// Mỗi phiên có `syncId` và khóa `ek` riêng; các `cmd 590` gửi tuần tự, chờ máy chủ trả lời
+/// từng lệnh; `ussidx` tăng dần. Hết phiên nào gửi `cmd 591` cho phiên đó.
+async fn run_sync_v2<F>(
+    s: &Session,
+    threads: &[Thread],
+    resolved: &[(String, String)],
+    plan: &SyncPlan,
+    on_progress: &mut F,
+) -> (V2Outcome, Option<crate::sync_state::SyncOutcome>)
+where
+    F: FnMut(f32, String),
+{
+    if !crate::zproto_host::is_available() {
+        return (V2Outcome::NotStarted("máy chưa có module đồng bộ của Zalo PC".into()), None);
+    }
+    if !crate::socket::is_connected() {
+        return (V2Outcome::NotStarted("WebSocket chưa kết nối".into()), None);
+    }
+    let cancelled = || PHONE_SYNC_CANCEL.load(Ordering::Relaxed);
+    let temp_key = latest_mobile_temp_key();
+    let mut ussidx: u32 = 0;
+    crate::logger::log_sync(&format!(
+        "V2 bắt đầu: partitions={} temp_key={}",
+        resolved.len(),
+        !temp_key.is_empty()
+    ));
+
+    // Bước 1 — phiên danh sách hội thoại.
+    on_progress(
+        0.08,
+        "📲 Đang gửi yêu cầu đồng bộ tới Zalo trên điện thoại…".to_string(),
+    );
+    let conv_query = [chat::SyncV2Query {
+        partition: String::new(),
+        from: 0,
+        to: chat::SYNC_V2_MAX_TS,
+        limit: chat::SYNC_V2_NO_LIMIT,
+    }];
+    let conv_id = match request_v2_with_retry(
+        s,
+        V2Kind::Conversation,
+        V2_PRIORITY_RECENT,
+        &conv_query,
+        &temp_key,
+        &mut ussidx,
+    )
+    .await
+    {
+        Ok(id) => id,
+        Err(e) => return (V2Outcome::NotStarted(e.to_string()), None),
+    };
+
+    // Chờ điện thoại phản hồi / người dùng xác nhận (`connectTimeout`).
+    let started = std::time::Instant::now();
+    let mut prompted = false;
+    loop {
+        if cancelled() {
+            close_all_v2_sessions(crate::socket::SYNC_DISPOSE_USER_CANCEL);
+            return (V2Outcome::Cancelled, None);
+        }
+        match v2_session_phase(&conv_id) {
+            Some(V2Phase::Requested) => {
+                if started.elapsed() >= V2_FIRST_RESPONSE_WAIT {
+                    crate::logger::log_sync(&format!(
+                        "V2: điện thoại không phản hồi sau {}s",
+                        started.elapsed().as_secs()
+                    ));
+                    close_v2_session(&conv_id, crate::socket::SYNC_DISPOSE_OUTDATED);
+                    return (V2Outcome::NotStarted("điện thoại không phản hồi Sync V2".into()), None);
+                }
+            }
+            Some(V2Phase::WaitingConfirm) => {
+                if !prompted {
+                    prompted = true;
+                    on_progress(
+                        0.10,
+                        "📲 Mở Zalo trên điện thoại và bấm 'Đồng bộ' để tiếp tục…".to_string(),
+                    );
+                }
+                if started.elapsed() >= V2_CONFIRM_WAIT {
+                    close_v2_session(&conv_id, crate::socket::SYNC_DISPOSE_OUTDATED);
+                    set_last_phone_sync_error(Some(
+                        "⚠️ Hết thời gian chờ xác nhận đồng bộ trên điện thoại.".into(),
+                    ));
+                    return (V2Outcome::Finished, None);
+                }
+            }
+            Some(V2Phase::Confirmed | V2Phase::Done) => break,
+            Some(V2Phase::Rejected) => {
+                close_v2_session(&conv_id, crate::socket::SYNC_DISPOSE_USER_CANCEL);
+                set_last_phone_sync_error(Some(
+                    "⚠️ Bạn đã từ chối yêu cầu đồng bộ tin nhắn trên điện thoại".into(),
+                ));
+                return (V2Outcome::Rejected, None);
+            }
+            Some(V2Phase::Failed) => {
+                let code = v2_session_error(&conv_id).unwrap_or(-1);
+                close_v2_session(&conv_id, crate::socket::SYNC_DISPOSE_ERROR);
+                set_last_phone_sync_error(Some(format!(
+                    "⚠️ Zalo trên điện thoại báo lỗi đồng bộ (mã {code})."
+                )));
+                return (V2Outcome::Finished, None);
+            }
+            None => return (V2Outcome::NotStarted("phiên đồng bộ bị đóng".into()), None),
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    crate::logger::log_sync(&format!(
+        "V2 điện thoại đã xác nhận sau {}ms",
+        started.elapsed().as_millis()
+    ));
+    on_progress(
+        0.12,
+        "📲 Điện thoại đã xác nhận — đang nhận danh sách hội thoại…".to_string(),
+    );
+
+    // Đợi phiên hội thoại xong (Zalo PC cần danh sách này trước khi xin tin nhắn).
+    let conv_wait = std::time::Instant::now();
+    while !v2_session_phase(&conv_id).is_none_or(V2Phase::is_final)
+        && conv_wait.elapsed() < Duration::from_secs(60)
+        && v2_session_idle_secs(&conv_id).unwrap_or(0) < 30
+    {
+        if cancelled() {
+            close_all_v2_sessions(crate::socket::SYNC_DISPOSE_USER_CANCEL);
+            return (V2Outcome::Cancelled, None);
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let conv_ok = v2_session_phase(&conv_id) == Some(V2Phase::Done);
+    crate::logger::log_sync(&format!("V2 phiên hội thoại kết thúc: done={conv_ok}"));
+    close_v2_session(
+        &conv_id,
+        if conv_ok {
+            crate::socket::SYNC_DISPOSE_SUCCESS
+        } else {
+            crate::socket::SYNC_DISPOSE_ERROR
+        },
+    );
+
+    let ordered = order_partitions_by_recency(threads, resolved, plan);
+    if ordered.is_empty() {
+        set_last_phone_sync_error(Some(
+            "⚠️ Không tìm được hội thoại nào để xin tin nhắn từ điện thoại.".into(),
+        ));
+        return (V2Outcome::Finished, None);
+    }
+    crate::logger::log_sync(&format!(
+        "V2 kế hoạch: mode={} hội_thoại={} khoảng_thiếu={}",
+        if plan.full { "full" } else { "incremental" },
+        ordered.len(),
+        plan.gaps_used.len()
+    ));
+
+    // Bước 2 — 100 tin của 10 hội thoại mới nhất (tempKey gửi ở phiên tin nhắn đầu tiên).
+    // Chỉ khi đồng bộ toàn bộ: lần đồng bộ phần thiếu đã ít hội thoại, lấy luôn ở bước 3.
+    let mut sessions: Vec<String> = Vec::new();
+    // Phiên lấy toàn bộ → (thread_id, from) để biết hội thoại nào cần xin lại khi phiên lỗi.
+    let mut session_threads: std::collections::HashMap<String, Vec<(String, i64)>> =
+        std::collections::HashMap::new();
+    let mut unsent_threads: Vec<(String, i64)> = Vec::new();
+    let mut first_msg_temp_key = temp_key.clone();
+    if plan.full {
+        let recent: Vec<chat::SyncV2Query> = ordered
+            .iter()
+            .take(V2_RECENT_CONVS)
+            .map(|(_, q)| chat::SyncV2Query {
+                limit: V2_RECENT_LIMIT,
+                ..q.clone()
+            })
+            .collect();
+        match request_v2_with_retry(
+            s,
+            V2Kind::Message,
+            V2_PRIORITY_RECENT,
+            &recent,
+            &first_msg_temp_key,
+            &mut ussidx,
+        )
+        .await
+        {
+            Ok(id) => {
+                sessions.push(id);
+                first_msg_temp_key.clear();
+            }
+            Err(e) => crate::logger::log_sync(&format!("V2 phiên tin gần đây lỗi: {e}")),
+        }
+    }
+
+    // Bước 3 — toàn bộ tin (hoặc phần thiếu), mỗi phiên 30 hội thoại.
+    let chunks: Vec<&[(String, chat::SyncV2Query)]> = ordered.chunks(V2_CONVS_PER_SESSION).collect();
+    let total_chunks = chunks.len();
+    let mut failed_requests = 0usize;
+    for (i, chunk) in chunks.into_iter().enumerate() {
+        if cancelled() {
+            close_all_v2_sessions(crate::socket::SYNC_DISPOSE_USER_CANCEL);
+            return (V2Outcome::Cancelled, None);
+        }
+        on_progress(
+            0.14 + 0.06 * ((i + 1) as f32 / total_chunks.max(1) as f32),
+            format!("📲 Đang xin tin nhắn từ điện thoại ({}/{total_chunks} nhóm hội thoại)…", i + 1),
+        );
+        let queries: Vec<chat::SyncV2Query> = chunk.iter().map(|(_, q)| q.clone()).collect();
+        let members: Vec<(String, i64)> = chunk.iter().map(|(t, q)| (t.clone(), q.from)).collect();
+        match request_v2_with_retry(
+            s,
+            V2Kind::Message,
+            V2_PRIORITY_ALL,
+            &queries,
+            &first_msg_temp_key,
+            &mut ussidx,
+        )
+        .await
+        {
+            Ok(id) => {
+                crate::logger::log_sync(&format!(
+                    "V2 phiên {}/{total_chunks}: sync={} hội_thoại={}",
+                    i + 1,
+                    id.chars().take(8).collect::<String>(),
+                    members.len()
+                ));
+                session_threads.insert(id.clone(), members);
+                sessions.push(id);
+                first_msg_temp_key.clear();
+            }
+            Err(e) => {
+                failed_requests += 1;
+                crate::logger::log_sync(&format!("V2 phiên {}/{total_chunks} lỗi gửi: {e}", i + 1));
+                unsent_threads.extend(members);
+            }
+        }
+    }
+    crate::logger::log_sync(&format!(
+        "V2 đã gửi {} phiên tin nhắn ({} lỗi gửi)",
+        sessions.len(),
+        failed_requests
+    ));
+    if sessions.is_empty() {
+        set_last_phone_sync_error(Some(
+            "⚠️ Máy chủ Zalo không nhận yêu cầu lấy tin nhắn — thử lại sau ít phút.".into(),
+        ));
+        return (V2Outcome::Finished, None);
+    }
+
+    // Chờ các phiên nhận đủ gói (`isLast = 1`).
+    let wait_started = std::time::Instant::now();
+    let total = sessions.len();
+    let mut woken: std::collections::HashSet<String> = std::collections::HashSet::new();
+    loop {
+        if cancelled() {
+            close_all_v2_sessions(crate::socket::SYNC_DISPOSE_USER_CANCEL);
+            return (V2Outcome::Cancelled, None);
+        }
+        let finished = sessions
+            .iter()
+            .filter(|id| v2_session_phase(id).is_none_or(V2Phase::is_final))
+            .count();
+        let all_final = finished == total
+            && sync_v2_inflight_count() == 0
+            && sessions.iter().all(|id| pending_sync_v2_batch_count(id) == 0);
+        if all_final {
+            break;
+        }
+        let min_idle = sessions
+            .iter()
+            .filter(|id| !v2_session_phase(id).is_none_or(V2Phase::is_final))
+            .filter_map(|id| v2_session_idle_secs(id))
+            .min()
+            .unwrap_or(0);
+        // Điện thoại im lâu (thường do Zalo trên điện thoại bị đẩy xuống nền) → gửi `cmd 592`
+        // đánh thức một lần cho mỗi phiên chưa xong, như Zalo PC khi nhận `mobile idle`.
+        if Duration::from_secs(min_idle) >= V2_WAKEUP_AFTER {
+            for id in sessions
+                .iter()
+                .filter(|id| !v2_session_phase(id).is_none_or(V2Phase::is_final))
+            {
+                if woken.insert(id.clone()) {
+                    let ok = crate::socket::send_mobile_wakeup(id);
+                    crate::logger::log_sync(&format!(
+                        "V2 điện thoại im {min_idle}s → đánh thức sync={} ok={ok}",
+                        id.chars().take(8).collect::<String>()
+                    ));
+                }
+            }
+        }
+        if Duration::from_secs(min_idle) >= V2_STALL_TIMEOUT
+            && sync_v2_inflight_count() == 0
+        {
+            crate::logger::log_sync(&format!(
+                "V2 dừng chờ: không có gói mới sau {min_idle}s ({finished}/{total} phiên xong)"
+            ));
+            break;
+        }
+        if wait_started.elapsed() >= V2_TOTAL_WAIT {
+            crate::logger::log_sync("V2 dừng chờ: quá thời gian tối đa");
+            break;
+        }
+        on_progress(
+            0.20 + 0.25 * (finished as f32 / total as f32),
+            format!(
+                "📥 Đang nhận tin nhắn từ điện thoại: {finished}/{total} phần, {} tin đã nhập…",
+                sync_v2_imported_count()
+            ),
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Gói `isLast` có thể tới sớm hơn các gói song song vài trăm ms.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    let _ = sync_v2_batch_lock().lock().await;
+
+    let mut done = 0usize;
+    let mut failed = 0usize;
+    let mut outcome = crate::sync_state::SyncOutcome {
+        full: plan.full,
+        gaps_used: plan.gaps_used.clone(),
+        ok_threads: Vec::new(),
+        failed_threads: unsent_threads,
+    };
+    for id in &sessions {
+        let phase = v2_session_phase(id);
+        let members = session_threads.get(id);
+        let ok = phase == Some(V2Phase::Done);
+        let reason = if ok {
+            done += 1;
+            crate::socket::SYNC_DISPOSE_SUCCESS
+        } else {
+            failed += 1;
+            crate::socket::SYNC_DISPOSE_ERROR
+        };
+        if let Some(members) = members {
+            if ok {
+                outcome.ok_threads.extend(members.iter().map(|(t, _)| t.clone()));
+            } else {
+                outcome.failed_threads.extend(members.iter().cloned());
+            }
+        }
+        let line = format!(
+            "V2 phiên {}: phase={phase:?} err={:?} imported={} partitions={} idle={:?}s",
+            id.chars().take(8).collect::<String>(),
+            v2_session_error(id),
+            v2_session_imported(id),
+            v2_session_partitions(id),
+            v2_session_idle_secs(id),
+        );
+        if ok {
+            crate::logger::log_sync(&line);
+        } else {
+            let tids: Vec<&str> = members
+                .map(|m| m.iter().map(|(t, _)| t.as_str()).collect())
+                .unwrap_or_default();
+            crate::logger::log_sync_error(&format!("{line} CHƯA XONG — hội thoại: {}", tids.join(",")));
+        }
+        if phase.is_some() {
+            close_v2_session(id, reason);
+        }
+    }
+    // Phiên lỗi do chưa nhận đủ: lần sau xin lại từ đầu (không biết đã tới đâu).
+    for (_, from) in &mut outcome.failed_threads {
+        *from = if plan.full { 0 } else { *from };
+    }
+    let imported = sync_v2_imported_count();
+    let retry_n = outcome.failed_threads.len();
+    let total = sessions.len();
+    crate::logger::log_sync(&format!(
+        "V2 kết thúc: {done}/{total} phiên xong, {failed} chưa xong, {imported} tin đã nhập, {retry_n} hội thoại chờ xin lại"
+    ));
+    if failed == 0 && failed_requests == 0 {
+        set_last_mobile_sync_status(Some(format!(
+            "🎉 Đã đồng bộ thành công {imported} tin nhắn từ điện thoại!"
+        )));
+    } else if imported > 0 || done > 0 {
+        set_last_mobile_sync_status(Some(format!(
+            "⚠️ Đã đồng bộ {imported} tin nhắn từ điện thoại; {retry_n} hội thoại chưa nhận đủ — bấm Đồng bộ lại, app chỉ xin lại đúng các hội thoại này.",
+        )));
+    } else {
+        set_last_phone_sync_error(Some(
+            "⚠️ Điện thoại chưa gửi tin nhắn nào — giữ Zalo trên điện thoại mở rồi thử lại.".into(),
+        ));
+        return (V2Outcome::Finished, None);
+    }
+    (V2Outcome::Finished, Some(outcome))
+}
+
+/// Đồng bộ qua V1 (`pull_mobile_msg`, cmd 12000) cho điện thoại không hỗ trợ Sync V2.
+/// Trả về `true` khi người dùng bấm Dừng hoặc từ chối.
+async fn run_sync_v1<F>(s: &Session, uin: &str, on_progress: &mut F) -> bool
+where
+    F: FnMut(f32, String),
+{
+    set_last_mobile_sync_status(None);
+    let pub_key = generate_sync_public_key_for(uin);
+    if pub_key.is_empty() {
+        let err = "⚠️ Không tạo được khoá RSA đồng bộ cho điện thoại".to_string();
+        set_last_phone_sync_error(Some(err.clone()));
+        on_progress(0.15, err);
+        return false;
+    }
+    PHONE_SYNC_V1_REQUESTED.store(true, Ordering::Release);
+    let _request = PhoneSyncV1Request;
+    match chat::request_phone_sync(s, &pub_key).await {
+        Ok(resp) => {
+            let ec = resp.get("error_code").and_then(serde_json::Value::as_i64);
+            let code = ec.map_or_else(|| "missing".to_owned(), |code| code.to_string());
+            crate::logger::log_sync(&format!("V1 pull_mobile_msg response: error_code={code}"));
+            if ec != Some(0) {
+                let em = resp
+                    .get("error_message")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("máy chủ từ chối yêu cầu đồng bộ V1");
+                let err = format!("⚠️ Yêu cầu đồng bộ V1 thất bại (code {code}): {em}");
+                set_last_phone_sync_error(Some(err.clone()));
+                on_progress(0.15, err);
+                return false;
+            }
+            on_progress(
+                0.15,
+                "📲 Đã gửi yêu cầu đồng bộ tới Zalo trên điện thoại — hãy mở Zalo trên điện thoại và bấm 'Đồng bộ'…".to_string(),
+            );
+        }
+        Err(e) => {
+            crate::logger::log_sync(&format!("V1 pull_mobile_msg FAIL: {e}"));
+            let err = format!("⚠️ Không gửi được yêu cầu đồng bộ tới điện thoại: {e}");
+            set_last_phone_sync_error(Some(err.clone()));
+            on_progress(0.15, err);
+            return false;
+        }
+    }
+
+    let is_error = |st: &str| st.contains("Lỗi") || st.contains("Không thể") || st.contains("thất bại");
+    let deadline = std::time::Instant::now() + Duration::from_secs(90);
+    let mut confirmed = false;
+    while std::time::Instant::now() < deadline {
+        if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
+            let _ = chat::cancel_phone_sync(s, &pub_key).await;
+            return true;
+        }
+        if let Some(st) = last_mobile_sync_status() {
+            if is_error(&st) {
+                set_last_phone_sync_error(Some(st.clone()));
+                on_progress(0.17, st);
+                break;
+            } else if st.contains("từ chối") {
+                set_last_phone_sync_error(Some(st.clone()));
+                let _ = chat::cancel_phone_sync(s, &pub_key).await;
+                return true;
+            } else if st.contains("đã xác nhận")
+                || st.contains("đang nén")
+                || st.contains("Đang tải và giải mã")
+                || st.contains("thành công")
+            {
+                confirmed = true;
+                on_progress(0.40, st);
+                break;
+            }
+            on_progress(0.20, st);
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    let mut ok = false;
+    if confirmed {
+        // V1: điện thoại nén cả kho tin rồi mới gửi (~4 phút với tài khoản vừa phải).
+        let finish = std::time::Instant::now() + Duration::from_secs(600);
+        while std::time::Instant::now() < finish {
+            if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
+                let _ = chat::cancel_phone_sync(s, &pub_key).await;
+                return true;
+            }
+            if let Some(st) = last_mobile_sync_status() {
+                if st.contains("thành công") {
+                    ok = true;
+                    on_progress(0.95, st);
+                    break;
+                } else if is_error(&st) {
+                    set_last_phone_sync_error(Some(st.clone()));
+                    on_progress(1.0, st);
+                    break;
+                }
+                on_progress(0.70, st);
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+    if !ok && last_phone_sync_error().is_none() {
+        set_last_phone_sync_error(Some(
+            "⚠️ Hết thời gian chờ dữ liệu đồng bộ từ điện thoại.".to_string(),
+        ));
+    }
+    if ok {
+        let _ = chat::clean_sync(s, &pub_key).await;
+    } else {
+        let _ = chat::cancel_phone_sync(s, &pub_key).await;
+    }
+    clear_sync_keys();
+    false
 }
 
 /// Synchronize messages and retain non-fatal endpoint failures for the completion event.
@@ -416,340 +998,160 @@ where
         .map(|l| l.uin.as_str())
         .unwrap_or_default()
         .to_string();
-    let pub_key = generate_sync_public_key_for(&uin);
     let before_total: usize = threads.iter().map(|t| t.messages.len()).sum();
     let mut warnings = Vec::new();
+    // Đồng bộ phần thiếu: các bước tải từ máy chủ cũng chỉ làm với hội thoại có tin mới.
+    let mut sync_mode_incremental = false;
+    let since_ms = if send_phone_prompt {
+        let st = crate::sync_state::load(&uin);
+        st.gaps
+            .iter()
+            .map(|g| g.from)
+            .chain(std::iter::once(st.last_sync_success_ts))
+            .filter(|ts| *ts > 0)
+            .min()
+            .map_or(0, |ts| (ts - crate::sync_state::RANGE_MARGIN_MS).max(0))
+    } else {
+        0
+    };
 
     if send_phone_prompt {
         set_last_mobile_sync_status(None);
         set_last_phone_sync_error(None);
         reset_sync_v2_imported_count();
+        // Phiên cũ còn sót (lần bấm trước bị ngắt) → báo điện thoại bỏ (`OutDated`).
+        close_all_v2_sessions(crate::socket::SYNC_DISPOSE_OUTDATED);
 
-        // Phase 1 — Dual Sync (iOS V2 -> Android V1 fallback):
-        // iOS dùng Sync V2 (`cmd 590` `transfer_sync2`) và phản hồi rất nhanh (~0.5–1.5s).
-        // Android APK không hỗ trợ `transfer_sync2`, chỉ hỗ trợ Sync V1 (`cmd 12000`
-        // `pull_mobile_msg` -> `transfer_msg`/`syncmsgmb` -> `.db.crypt`).
-        // Vì vậy: gửi `cmd 590` trước KHÔNG kèm V1 (tránh 2 phiên đè nhau trên iOS), thăm dò
-        // 10s; nếu im lặng hoàn toàn thì dọn phiên V2 (`cmd 591` OutDated) rồi bắn V1!
-        on_progress(
-            0.10,
-            "📲 Đang gửi yêu cầu đồng bộ tới Zalo trên điện thoại (hãy mở Zalo trên điện thoại và bấm 'Đồng bộ ngay')…".to_string(),
-        );
+        on_progress(0.04, "Đang chuẩn bị danh sách hội thoại để đồng bộ…".to_string());
         let prepare_started = std::time::Instant::now();
-        crate::logger::log_sync("V2 partition lookup started");
-        let partitions = chat::resolve_thread_partitions(s, threads).await;
+        let force_full = FORCE_FULL_PHONE_SYNC.swap(false, Ordering::SeqCst);
+        let state = crate::sync_state::load(&uin);
+        let full = force_full || state.needs_full();
+        sync_mode_incremental = !full;
         crate::logger::log_sync(&format!(
-            "V2 partition lookup finished: count={}, elapsed_ms={}",
-            partitions.len(), prepare_started.elapsed().as_millis()
+            "Sync plan: mode={} force_full={force_full} full_done_ts={} last_success_ts={} last_alive_ts={} gaps={:?} failed_threads={}",
+            if full { "full" } else { "incremental" },
+            state.full_sync_done_ts,
+            state.last_sync_success_ts,
+            state.last_alive_ts,
+            state.gaps,
+            state.failed_threads.len()
         ));
+        let mut discovered = Vec::new();
+        if !threads.is_empty() && !full {
+            // Cần mốc tin cuối mới nhất từ máy chủ để biết hội thoại nào có tin trong khoảng thiếu.
+            match chat::get_last_msgs(s, &[]).await {
+                Ok(response) => chat::merge_previews(threads, &response),
+                Err(error) => warnings.push(format!(
+                    "Tải danh sách hội thoại: {}",
+                    sync_error_summary(&error)
+                )),
+            }
+        }
+        let candidates: &[Thread] = if threads.is_empty() {
+            let (friends, groups, recent) = tokio::join!(
+                chat::get_friends(s),
+                chat::get_groups(s),
+                chat::get_last_msgs(s, &[]),
+            );
+            crate::logger::log_sync(&format!(
+                "Phone sync cold start: friends={:?}, groups={:?}, previews_ok={}",
+                friends.as_ref().ok().map(Vec::len),
+                groups.as_ref().ok().map(Vec::len),
+                recent.is_ok()
+            ));
+            discovered.extend(friends.unwrap_or_default());
+            discovered.extend(groups.unwrap_or_default());
+            if let Ok(response) = recent {
+                chat::merge_previews(&mut discovered, &response);
+            }
+            discovered.as_slice()
+        } else {
+            threads.as_slice()
+        };
         if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
             return Ok(PhoneSyncReport::default());
         }
 
-        let mut v2_sync_id = start_sync_v2_session(s, &partitions).await;
-
-        let mut v2_got_response = false;
-        let probe_start = std::time::Instant::now();
-        if v2_sync_id.is_some() {
-            // Match Zalo PC 26.11.12 `shared-worker.js` `connectTimeout: 10_000` (10s).
-            for _ in 0..20 {
-                if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-                    if let Some(sid) = v2_sync_id.as_deref() {
-                        crate::socket::send_sync_ack_delete(
-                            sid,
-                            crate::socket::SYNC_DISPOSE_USER_CANCEL,
-                        );
-                        remove_sync_v2_session(sid);
-                    }
-                    set_active_v2_sync_id(None);
-                    return Ok(PhoneSyncReport::default());
-                }
-                if last_mobile_sync_status().is_some() {
-                    v2_got_response = true;
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-        }
-
-        // Check once more after the final sleep before falling back.
-        v2_got_response |= v2_sync_id.is_some() && last_mobile_sync_status().is_some();
-        let mut v1_request = None;
-        if !v2_got_response {
-            if let Some(sid) = v2_sync_id.take() {
-                crate::logger::log_sync(&format!(
-                    "V2 chưa có phản hồi từ điện thoại sau {:.1}s; chuyển sang V1",
-                    probe_start.elapsed().as_secs_f64()
-                ));
-                crate::socket::send_sync_ack_delete(&sid, crate::socket::SYNC_DISPOSE_OUTDATED);
-                remove_sync_v2_session(&sid);
-            } else {
-                crate::logger::log_sync("V2 không gửi được yêu cầu; chuyển sang V1");
-                if !crate::zproto_host::is_available() {
-                    on_progress(
-                        0.12,
-                        "⚠️ Máy chưa cài Zalo PC → dùng cách đồng bộ cũ (chậm, có thể mất vài phút). Nên cài Zalo PC để đồng bộ nhanh và đầy đủ hơn.".to_string(),
-                    );
-                }
-            }
-            set_active_v2_sync_id(None);
-            set_last_phone_sync_error(None);
-            set_last_mobile_sync_status(None);
-            if !pub_key.is_empty() {
-                PHONE_SYNC_V1_REQUESTED.store(true, Ordering::Release);
-                let request = PhoneSyncV1Request;
-                match chat::request_phone_sync(s, &pub_key).await {
-                    Ok(resp) => {
-                        let ec = resp
-                            .get("error_code")
-                            .and_then(serde_json::Value::as_i64);
-                        let code = ec.map_or_else(|| "missing".to_owned(), |code| code.to_string());
-                        crate::logger::log_sync(&format!(
-                            "V1 pull_mobile_msg response: error_code={code}"
-                        ));
-                        if ec == Some(0) {
-                            v1_request = Some(request);
-                            on_progress(
-                                0.15,
-                                "📲 Đã gửi yêu cầu đồng bộ tới Zalo trên điện thoại — hãy mở Zalo trên điện thoại và bấm 'Đồng bộ'…".to_string(),
-                            );
-                        } else {
-                            let em = resp
-                                .get("error_message")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("máy chủ từ chối yêu cầu đồng bộ V1");
-                            let err = format!("⚠️ Yêu cầu đồng bộ V1 thất bại (code {code}): {em}");
-                            set_last_phone_sync_error(Some(err.clone()));
-                            on_progress(0.15, err);
-                        }
-                    }
-                    Err(e) => {
-                        crate::logger::log_sync(&format!("V1 pull_mobile_msg FAIL: {e}"));
-                        let err = format!("⚠️ Không gửi được yêu cầu đồng bộ tới điện thoại: {e}");
-                        set_last_phone_sync_error(Some(err.clone()));
-                        on_progress(0.15, err);
-                    }
-                }
-            } else {
-                let err = "⚠️ Không tạo được khoá RSA đồng bộ cho điện thoại".to_string();
-                set_last_phone_sync_error(Some(err.clone()));
-                on_progress(0.15, err);
-            }
-        }
-
-        let v1_active = v1_request.is_some();
-        // Chờ user xác nhận trên phone (tối đa 90s kể cả lúc probe). Không gửi lại gì cả.
-        let confirm_window = if v2_sync_id.is_some() {
-            Duration::from_secs(90).saturating_sub(probe_start.elapsed())
-        } else if v1_active {
-            Duration::from_secs(90)
-        } else {
-            Duration::ZERO
+        // Kế hoạch như Zalo PC: FULL khi chưa đồng bộ toàn bộ lần nào; còn lại chỉ xin các
+        // hội thoại có tin trong khoảng thiếu hoặc thuộc phiên lỗi lần trước.
+        let mut plan = SyncPlan {
+            full,
+            ..SyncPlan::default()
         };
-        let deadline = std::time::Instant::now() + confirm_window;
-        let mut confirmed = false;
-        let mut rejected = false;
-        let mut had_error = false;
-        while std::time::Instant::now() < deadline {
+        let needed: Vec<Thread> = if full {
+            Vec::new()
+        } else {
+            plan.gaps_used = state.gaps.clone();
+            let mut out = Vec::new();
+            for t in candidates {
+                let from_gap = state.gap_from_for(thread_last_ts_ms(t));
+                let from_failed = state
+                    .failed_threads
+                    .get(&t.id)
+                    .or_else(|| state.failed_threads.get(bare_thread_id(&t.id)))
+                    .copied();
+                let from = match (from_gap, from_failed) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
+                if let Some(from) = from {
+                    plan.from_by_thread.insert(t.id.clone(), from);
+                    out.push(t.clone());
+                }
+            }
+            out
+        };
+        let candidates: &[Thread] = if full { candidates } else { &needed };
+
+        if !full && candidates.is_empty() {
+            // `request_aborted_pc` / `no_missing_ms`: không thiếu gì → không hỏi điện thoại.
+            crate::logger::log_sync(&format!(
+                "Sync: không thiếu tin (no_missing_ms) — bỏ qua điện thoại, xoá {} khoảng thiếu",
+                plan.gaps_used.len()
+            ));
+            crate::sync_state::record_outcome(
+                &uin,
+                &crate::sync_state::SyncOutcome {
+                    full: false,
+                    gaps_used: plan.gaps_used.clone(),
+                    ..Default::default()
+                },
+            );
+            set_last_mobile_sync_status(Some(
+                "✅ Tin nhắn trên máy đã đầy đủ — không cần lấy thêm từ điện thoại.".into(),
+            ));
+        } else {
+            let resolved = chat::resolve_thread_partitions_with_ids(s, candidates).await;
+            crate::logger::log_sync(&format!(
+                "V2 partition lookup finished: count={}, elapsed_ms={}",
+                resolved.len(),
+                prepare_started.elapsed().as_millis()
+            ));
             if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-                if let Some(sid) = v2_sync_id.as_deref() {
-                    crate::socket::send_sync_ack_delete(
-                        sid,
-                        crate::socket::SYNC_DISPOSE_USER_CANCEL,
-                    );
-                    remove_sync_v2_session(sid);
-                }
-                if v1_active {
-                    let _ = chat::cancel_phone_sync(s, &pub_key).await;
-                }
-                set_active_v2_sync_id(None);
                 return Ok(PhoneSyncReport::default());
             }
-            if let Some(st) = last_mobile_sync_status().as_deref() {
-                let is_error = st.contains("Lỗi") || st.contains("Không thể") || st.contains("thất bại");
-                if is_error {
-                    had_error = true;
-                    set_last_phone_sync_error(Some(st.to_string()));
-                    on_progress(0.17, st.to_string());
-                    break;
-                } else if st.contains("từ chối") {
-                    rejected = true;
-                    set_last_phone_sync_error(Some(st.to_string()));
-                    on_progress(1.0, st.to_string());
-                    break;
-                } else if st.contains("đã xác nhận")
-                    || st.contains("đang nén")
-                    || st.contains("giải mã")
-                    || st.contains("Đang tải và giải mã")
-                    || st.contains("bỏ qua 1 phân vùng")
-                    || st.contains("chờ gói khóa phiên")
-                    || st.contains("Đã nhận gói đồng bộ")
-                    || st.contains("thành công")
-                {
-                    confirmed = true;
-                    on_progress(0.40, st.to_string());
-                    break;
-                } else {
-                    on_progress(0.20, st.to_string());
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(500)).await;
-        }
-        if rejected {
-            if let Some(sid) = v2_sync_id.as_deref() {
-                crate::socket::send_sync_ack_delete(sid, crate::socket::SYNC_DISPOSE_USER_CANCEL);
-                remove_sync_v2_session(sid);
-            }
-            if v1_active {
-                let _ = chat::cancel_phone_sync(s, &pub_key).await;
-            }
-            set_active_v2_sync_id(None);
-            return Ok(PhoneSyncReport::default());
-        }
 
-        if confirmed {
-            // Đã xác nhận → chỉ chờ batch / BackupReady, không gửi lại request.
-            on_progress(0.50, "📲 Đã xác nhận — chờ điện thoại nén & gửi gói tin…".to_string());
-            // V1: điện thoại nén cả kho tin rồi mới gửi, đo thực tế mất ~4 phút với
-            // tài khoản vừa phải, nên chờ lâu hơn V2 (gửi từng gói nhỏ).
-            let finish_wait = if v2_sync_id.is_none() && v1_active { 600 } else { 180 };
-            let mut finish_deadline = std::time::Instant::now() + Duration::from_secs(finish_wait);
-            let mut v2_meta_retry_used = false;
-            let mut ok = false;
-            while std::time::Instant::now() < finish_deadline {
-                if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-                    break;
-                }
-                let v2_done = v2_sync_id.is_some()
-                    && is_sync_v2_last_seen()
-                    && sync_v2_inflight_count() == 0
-                    && v2_sync_id
-                        .as_deref()
-                        .is_none_or(|sid| pending_sync_v2_batch_count(sid) == 0);
-                if v2_done {
-                    let done_msg = last_mobile_sync_status()
-                        .filter(|s| s.contains("thành công"))
-                        .unwrap_or_else(|| {
-                            format!(
-                                "🎉 Đã giải mã & đồng bộ thành công {} tin nhắn từ điện thoại vào ứng dụng!",
-                                sync_v2_imported_count()
-                            )
-                        });
-                    ok = true;
-                    on_progress(0.95, done_msg);
-                    tokio::time::sleep(Duration::from_millis(1200)).await;
-                    let _ = sync_v2_batch_lock().lock().await;
-                    break;
-                }
-                let missing_meta_stalled = v2_sync_id.as_deref().is_some_and(|sid| {
-                    !has_sync_v2_session(sid)
-                        && pending_sync_v2_batch_count(sid) > 0
-                        && pending_sync_v2_last_elapsed_secs().is_some_and(|secs| secs >= 12)
-                });
-                if missing_meta_stalled {
-                    if !v2_meta_retry_used {
-                        v2_meta_retry_used = true;
-                        if let Some(old_sid) = v2_sync_id.take() {
-                            crate::socket::send_sync_ack_delete(
-                                &old_sid,
-                                crate::socket::SYNC_DISPOSE_ERROR,
-                            );
-                            remove_sync_v2_session(&old_sid);
-                        }
-                        set_active_v2_sync_id(None);
-                        reset_sync_v2_imported_count();
-                        set_last_mobile_sync_status(None);
-                        crate::logger::log_sync(
-                            "V2 thiếu metadata sau isLast=1 (12s) -> dọn phiên cũ & tự động yêu cầu phiên Sync V2 mới",
-                        );
+            let (v2, outcome) = run_sync_v2(s, candidates, &resolved, &plan, &mut on_progress).await;
+            if let Some(outcome) = &outcome {
+                crate::sync_state::record_outcome(&uin, outcome);
+            }
+            match v2 {
+                V2Outcome::Finished => {}
+                V2Outcome::Cancelled | V2Outcome::Rejected => return Ok(PhoneSyncReport::default()),
+                V2Outcome::NotStarted(reason) => {
+                    crate::logger::log_sync_error(&format!("V2 không chạy được ({reason}); chuyển sang V1"));
+                    if !crate::zproto_host::is_available() {
                         on_progress(
-                            0.55,
-                            "🔄 Điện thoại thiếu gói khóa phiên (metadata) — đang tự động thử lại phiên đồng bộ…".to_string(),
+                            0.12,
+                            "⚠️ Máy chưa cài Zalo PC → dùng cách đồng bộ cũ (chậm, có thể mất vài phút). Nên cài Zalo PC để đồng bộ nhanh và đầy đủ hơn.".to_string(),
                         );
-                        if let Some(new_sid) = start_sync_v2_session(s, &partitions).await {
-                            v2_sync_id = Some(new_sid);
-                            finish_deadline = std::time::Instant::now() + Duration::from_secs(120);
-                            tokio::time::sleep(Duration::from_millis(500)).await;
-                            continue;
-                        } else {
-                            let err = "⚠️ Đồng bộ thất bại: điện thoại không gửi gói khóa phiên (metadata) và không thể mở phiên mới — vui lòng thử lại.".to_string();
-                            set_last_phone_sync_error(Some(err.clone()));
-                            on_progress(1.0, err);
-                            break;
-                        }
-                    } else {
-                        let err = "⚠️ Đồng bộ thất bại: điện thoại không gửi gói khóa phiên (metadata) — hãy mở lại Zalo trên điện thoại rồi thử đồng bộ lại.".to_string();
-                        set_last_phone_sync_error(Some(err.clone()));
-                        on_progress(1.0, err);
-                        break;
+                    }
+                    if run_sync_v1(s, &uin, &mut on_progress).await {
+                        return Ok(PhoneSyncReport::default());
                     }
                 }
-                if let Some(st) = last_mobile_sync_status().as_deref() {
-                    if st.contains("thành công") {
-                        ok = true;
-                        on_progress(0.95, st.to_string());
-                        if v2_sync_id.is_some() {
-                            // Đợi nhịp ngắn để các batch upload song song (nếu tới lệch thứ tự
-                            // sau gói `isLast=1`) kịp tải & ghi vào SQLite trước khi gửi `cmd 591`.
-                            tokio::time::sleep(Duration::from_millis(1200)).await;
-                            let _ = sync_v2_batch_lock().lock().await;
-                        }
-                        break;
-                    } else if st.contains("Lỗi") || st.contains("Không thể") || st.contains("thất bại") {
-                        set_last_phone_sync_error(Some(st.to_string()));
-                        on_progress(1.0, st.to_string());
-                        break;
-                    } else {
-                        on_progress(0.70, st.to_string());
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(500)).await;
             }
-            let cancelled = PHONE_SYNC_CANCEL.load(Ordering::Relaxed);
-            if !ok && !cancelled && last_phone_sync_error().is_none() {
-                set_last_phone_sync_error(Some(
-                    "⚠️ Hết thời gian chờ gói tin nhắn từ điện thoại (hãy giữ Zalo trên điện thoại mở)".to_string(),
-                ));
-            }
-            if v1_active && !ok && !cancelled && last_phone_sync_error().is_none() {
-                let error = "⚠️ Hết thời gian chờ dữ liệu đồng bộ V1 từ điện thoại".to_string();
-                set_last_phone_sync_error(Some(error.clone()));
-                on_progress(1.0, error);
-            }
-            // Xong (hoặc hết chờ) → 591 dọn session V2 hoặc clean/cancel V1.
-            if let Some(sid) = v2_sync_id.as_deref() {
-                let reason = if ok {
-                    crate::socket::SYNC_DISPOSE_SUCCESS
-                } else if cancelled {
-                    crate::socket::SYNC_DISPOSE_USER_CANCEL
-                } else {
-                    crate::socket::SYNC_DISPOSE_ERROR
-                };
-                crate::socket::send_sync_ack_delete(sid, reason);
-                remove_sync_v2_session(sid);
-            }
-            set_active_v2_sync_id(None);
-            if cancelled && v1_active {
-                let _ = chat::cancel_phone_sync(s, &pub_key).await;
-            } else if let Some(pub_k) = get_sync_public_key() {
-                let _ = crate::chat::clean_sync(s, &pub_k).await;
-            }
-            clear_sync_keys();
-        } else if v2_sync_id.is_some() || v1_active {
-            crate::logger::log_sync(&format!("Phone sync ended before transfer: v1={v1_active}, error={had_error}"));
-            if !had_error && last_phone_sync_error().is_none() {
-                set_last_phone_sync_error(Some(
-                    "⚠️ Hết thời gian chờ dữ liệu đồng bộ từ điện thoại.".to_string(),
-                ));
-            }
-            if let Some(sid) = v2_sync_id.as_deref() {
-                crate::socket::send_sync_ack_delete(sid, crate::socket::SYNC_DISPOSE_ERROR);
-                remove_sync_v2_session(sid);
-            }
-            if v1_active {
-                let _ = chat::cancel_phone_sync(s, &pub_key).await;
-            }
-            set_active_v2_sync_id(None);
         }
     }
     // Phase 1b: Synchronize pinned conversations from server (/api/pinconvers/list, #87)
@@ -762,8 +1164,7 @@ where
         chat::apply_pinned_threads(threads, &pinned_ids);
     }
 
-    if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-        let _ = chat::cancel_phone_sync(s, &pub_key).await;
+    if send_phone_prompt && PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
         return Ok(PhoneSyncReport::default());
     }
 
@@ -775,8 +1176,7 @@ where
             "📥 WebSocket ngoại tuyến — nhận hàng đợi tin nhắn dự phòng qua HTTP…".to_string(),
         );
         for batch_idx in 0..5 {
-            if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-                let _ = chat::cancel_phone_sync(s, &pub_key).await;
+            if send_phone_prompt && PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
                 return Ok(PhoneSyncReport {
                     warnings,
                     ..PhoneSyncReport::default()
@@ -828,9 +1228,11 @@ where
             sync_error_summary(&error)
         )),
     }
+    // Đồng bộ phần thiếu: danh sách gần đây ở trên đã đủ; chỉ lần đồng bộ toàn bộ mới quét
+    // xem trước của mọi hội thoại.
     let known_ids: Vec<String> = threads
         .iter()
-        .filter(|t| !t.id.is_empty())
+        .filter(|t| !t.id.is_empty() && !sync_mode_incremental)
         .map(|t| {
             if t.is_group && !t.id.starts_with('g') && !t.id.starts_with("group_") {
                 format!("g{}", t.id)
@@ -842,8 +1244,7 @@ where
     let chunks: Vec<&[String]> = known_ids.chunks(25).collect();
     let total_chunks = chunks.len().max(1);
     for (idx, chunk) in chunks.into_iter().enumerate() {
-        if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-            let _ = chat::cancel_phone_sync(s, &pub_key).await;
+        if send_phone_prompt && PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
             break;
         }
         match chat::get_last_msgs(s, chunk).await {
@@ -879,13 +1280,18 @@ where
                 && (t.is_group
                     || t.name.contains("Cloud của tôi")
                     || (!send2me_id.is_empty() && t.id == send2me_id))
+                && (!sync_mode_incremental || thread_last_ts_ms(t) >= since_ms)
         })
         .map(|(i, _)| i)
         .collect();
+    crate::logger::log_sync(&format!(
+        "Sync máy chủ: incremental={sync_mode_incremental} xem_trước_lô={} nhóm/Cloud={}",
+        known_ids.len().div_ceil(25),
+        cm_targets.len()
+    ));
     let total_cm = cm_targets.len().max(1);
     for (pos, tidx) in cm_targets.into_iter().enumerate() {
-        if PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
-            let _ = chat::cancel_phone_sync(s, &pub_key).await;
+        if send_phone_prompt && PHONE_SYNC_CANCEL.load(Ordering::Relaxed) {
             break;
         }
         let (tid, tname) = {
@@ -958,7 +1364,7 @@ where
     chat::deduplicate_threads(threads, None);
     chat::save_threads_cache_for(&uin_str, threads);
     let after_total: usize = threads.iter().map(|t| t.messages.len()).sum();
-    let mobile_added = sync_v2_imported_count();
+    let mobile_added = if send_phone_prompt { sync_v2_imported_count() } else { 0 };
     let added = (db_added + mobile_added).max(after_total.saturating_sub(before_total));
     let active_threads = threads.iter().filter(|t| !t.messages.is_empty()).count();
     let final_msg = if !warnings.is_empty() {
@@ -967,7 +1373,10 @@ where
             warnings.len(),
             warnings[0]
         )
-    } else if let Some(phone_note) = last_phone_sync_error().or_else(last_mobile_sync_status) {
+    } else if let Some(phone_note) = send_phone_prompt
+        .then(|| last_phone_sync_error().or_else(last_mobile_sync_status))
+        .flatten()
+    {
         format!(
             "{phone_note} · Đã đồng bộ Cloud/Nhóm: +{added} tin nhắn ({active_threads} hội thoại)"
         )
@@ -1450,6 +1859,57 @@ pub async fn import_mobile_backup_container(
     Ok(total_imported)
 }
 
+// ---------------------------------------------------------------------------------------------
+// Sync V2 — nhiều phiên song song, đúng mô hình `SessionManager` của Zalo PC 26.11.20
+// (`shared-worker.js`): mỗi phiên (`syncId`) có cặp khóa ephemeral `ek` RIÊNG
+// (`genSyncKeyPair()` trong constructor của session), dùng chung identity key `ik`
+// của tài khoản. Metadata (batchType 2) của phiên nào chỉ giải mã được bằng `ek` của
+// phiên đó, và gói tin nhắn (batchType 1) dùng `sessionRecord` lấy từ metadata của
+// chính phiên đó.
+// ---------------------------------------------------------------------------------------------
+
+/// Loại dữ liệu một phiên Sync V2 xin từ điện thoại (`req.type` trong `cmd 590`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V2Kind {
+    /// `type: "conversation"` — danh sách hội thoại (bước đầu, điện thoại xác nhận ở bước này).
+    Conversation,
+    /// `type: "message"` — tin nhắn của tối đa 30 hội thoại.
+    Message,
+}
+
+/// Trạng thái một phiên Sync V2, theo `sessionStep` + `Do.b` (MobileStatus) của Zalo PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum V2Phase {
+    /// Đã gửi `cmd 590`, chưa có phản hồi từ điện thoại.
+    Requested,
+    /// Điện thoại đang hiện hộp xác nhận (`status 3`).
+    WaitingConfirm,
+    /// Điện thoại đã xác nhận / tự xác nhận (`status 4 | 5`) hoặc đã gửi gói đầu tiên.
+    Confirmed,
+    /// Đã nhận gói `isLast = 1` của phiên.
+    Done,
+    /// Điện thoại báo lỗi cho cả phiên.
+    Failed,
+    /// Người dùng bấm từ chối trên điện thoại.
+    Rejected,
+}
+
+impl V2Phase {
+    fn rank(self) -> u8 {
+        match self {
+            V2Phase::Requested => 0,
+            V2Phase::WaitingConfirm => 1,
+            V2Phase::Confirmed => 2,
+            V2Phase::Done | V2Phase::Failed | V2Phase::Rejected => 3,
+        }
+    }
+
+    /// Phiên đã kết thúc (xong, lỗi hoặc bị từ chối).
+    pub fn is_final(self) -> bool {
+        self.rank() == 3
+    }
+}
+
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 pub struct SyncV2Keys {
     pub ik_pub: String,
@@ -1459,42 +1919,190 @@ pub struct SyncV2Keys {
 }
 
 #[derive(Debug, Clone)]
-struct SyncV2KeysRaw {
+struct V2Identity {
     ik_pub: Vec<u8>,
     ik_priv: Vec<u8>,
-    ek_pub: Vec<u8>,
-    ek_priv: Vec<u8>,
 }
 
-/// Khóa Sync V2 ed25519 của phiên hiện tại (raw bytes, giữ trong bộ nhớ).
-static CURRENT_V2_KEYS: std::sync::Mutex<Option<SyncV2KeysRaw>> = std::sync::Mutex::new(None);
+struct V2Session {
+    kind: V2Kind,
+    ek_pub: Vec<u8>,
+    ek_priv: Vec<u8>,
+    session_record: Option<Vec<u8>>,
+    phase: V2Phase,
+    partitions: usize,
+    last_activity: std::time::Instant,
+    error: Option<i64>,
+    imported: usize,
+}
 
-pub fn generate_sync_v2_keys_for(uin: &str) -> Result<SyncV2Keys> {
-    // wasmtime host (không cần Node.js). scripts/sync_v2_helper.js chỉ còn
-    // là tài liệu tham khảo cho luồng JS gốc (deprecated path).
-    // QUAN TRỌNG (đúng Zalo PC `genSyncKeyPair`): ik là IDENTITY key cố định
-    // của tài khoản (lưu `accounts/<uin>/sync_identity.json`, gen 1 lần duy nhất),
-    // chỉ ek là ephemeral (gen mới mỗi lần sync). Gen ik mới mỗi lần khiến điện
-    // thoại thấy key lạ → văng app khi bấm vào thông báo đồng bộ.
+/// Identity key `ik` của tài khoản đang đăng nhập (đọc từ `sync_identity.json`).
+static V2_IDENTITY: std::sync::Mutex<Option<V2Identity>> = std::sync::Mutex::new(None);
+
+static V2_SESSIONS: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, V2Session>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+fn v2_identity(host: &crate::zproto_host::ZprotoHost, uin: &str) -> Result<V2Identity> {
+    if let Some(id) = V2_IDENTITY.lock().ok().and_then(|g| g.clone()) {
+        return Ok(id);
+    }
+    let (ik_pub, ik_priv) = load_or_create_identity_key(host, uin)?;
+    let id = V2Identity { ik_pub, ik_priv };
+    if let Ok(mut g) = V2_IDENTITY.lock() {
+        *g = Some(id.clone());
+    }
+    Ok(id)
+}
+
+/// Mở một phiên Sync V2 mới: sinh `syncId` 32 ký tự base62 (`generateRandomString(32)`) và
+/// cặp khóa `ek` riêng cho phiên. Trả về `(sync_id, keys)` để dựng `cmd 590`.
+///
+/// # Errors
+/// Lỗi khi không nạp được module đồng bộ của Zalo PC hoặc không sinh được khóa.
+pub fn open_v2_session(uin: &str, kind: V2Kind, partitions: usize) -> Result<(String, SyncV2Keys)> {
+    // QUAN TRỌNG (đúng Zalo PC `genSyncKeyPair`): ik là IDENTITY key cố định của tài khoản,
+    // chỉ ek là ephemeral. Gen ik mới mỗi lần khiến điện thoại thấy thiết bị lạ.
     let host = crate::zproto_host::ZprotoHost::load()?;
-    let (ik_pub, ik_priv) = load_or_create_identity_key(&host, uin)?;
+    let id = v2_identity(&host, uin)?;
     let (ek_pub, ek_priv) = host.generate_keypair()?;
+    let sync_id = crate::param_cipher::random_base62(32);
     use base64::Engine;
     let keys = SyncV2Keys {
-        ik_pub: base64::engine::general_purpose::STANDARD.encode(&ik_pub),
-        ik_priv: hex_encode(&ik_priv),
+        ik_pub: base64::engine::general_purpose::STANDARD.encode(&id.ik_pub),
+        ik_priv: hex_encode(&id.ik_priv),
         ek_pub: base64::engine::general_purpose::STANDARD.encode(&ek_pub),
         ek_priv: hex_encode(&ek_priv),
     };
-    if let Ok(mut g) = CURRENT_V2_KEYS.lock() {
-        *g = Some(SyncV2KeysRaw { ik_pub, ik_priv, ek_pub: ek_pub.clone(), ek_priv });
+    if let Ok(mut m) = V2_SESSIONS.lock() {
+        m.insert(
+            sync_id.clone(),
+            V2Session {
+                kind,
+                ek_pub,
+                ek_priv,
+                session_record: None,
+                phase: V2Phase::Requested,
+                partitions,
+                last_activity: std::time::Instant::now(),
+                error: None,
+                imported: 0,
+            },
+        );
     }
-    Ok(keys)
+    Ok((sync_id, keys))
 }
 
-pub fn generate_sync_v2_keys() -> Result<SyncV2Keys> {
-    let uin = crate::account_manager::active_uin();
-    generate_sync_v2_keys_for(&uin)
+/// True khi `sync_id` là một phiên ZepLao đang mở (chưa gửi `cmd 591`).
+pub fn is_v2_session_open(sync_id: &str) -> bool {
+    !sync_id.is_empty() && V2_SESSIONS.lock().map(|m| m.contains_key(sync_id)).unwrap_or(false)
+}
+
+/// True khi còn ít nhất một phiên Sync V2 đang mở.
+pub fn any_v2_session_open() -> bool {
+    V2_SESSIONS.lock().map(|m| !m.is_empty()).unwrap_or(false)
+}
+
+pub fn v2_session_kind(sync_id: &str) -> Option<V2Kind> {
+    V2_SESSIONS.lock().ok()?.get(sync_id).map(|s| s.kind)
+}
+
+pub fn v2_session_phase(sync_id: &str) -> Option<V2Phase> {
+    V2_SESSIONS.lock().ok()?.get(sync_id).map(|s| s.phase)
+}
+
+/// Số hội thoại phiên xin (để hiện tiến độ).
+pub fn v2_session_partitions(sync_id: &str) -> usize {
+    V2_SESSIONS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(sync_id).map(|s| s.partitions))
+        .unwrap_or(0)
+}
+
+/// Mã lỗi điện thoại báo cho phiên (nếu có).
+pub fn v2_session_error(sync_id: &str) -> Option<i64> {
+    V2_SESSIONS.lock().ok()?.get(sync_id).and_then(|s| s.error)
+}
+
+/// Cập nhật trạng thái phiên. Không lùi trạng thái (vd. `Done` không quay về `Confirmed`).
+pub fn set_v2_session_phase(sync_id: &str, phase: V2Phase) {
+    if let Ok(mut m) = V2_SESSIONS.lock() {
+        if let Some(sess) = m.get_mut(sync_id) {
+            sess.last_activity = std::time::Instant::now();
+            if !sess.phase.is_final() && phase.rank() >= sess.phase.rank() {
+                sess.phase = phase;
+            }
+        }
+    }
+}
+
+/// Đánh dấu phiên vừa có hoạt động (gói tin, trạng thái) để reset bộ đếm `batchTimeout`.
+pub fn touch_v2_session(sync_id: &str) {
+    if let Ok(mut m) = V2_SESSIONS.lock() {
+        if let Some(sess) = m.get_mut(sync_id) {
+            sess.last_activity = std::time::Instant::now();
+        }
+    }
+}
+
+/// Đánh dấu cả phiên lỗi với mã `err` từ điện thoại.
+pub fn fail_v2_session(sync_id: &str, err: i64) {
+    if let Ok(mut m) = V2_SESSIONS.lock() {
+        if let Some(sess) = m.get_mut(sync_id) {
+            sess.last_activity = std::time::Instant::now();
+            sess.error = Some(err);
+            if !sess.phase.is_final() {
+                sess.phase = V2Phase::Failed;
+            }
+        }
+    }
+}
+
+/// Giây kể từ hoạt động cuối của phiên.
+pub fn v2_session_idle_secs(sync_id: &str) -> Option<u64> {
+    V2_SESSIONS
+        .lock()
+        .ok()?
+        .get(sync_id)
+        .map(|s| s.last_activity.elapsed().as_secs())
+}
+
+fn add_v2_session_imported(sync_id: &str, n: usize) {
+    if let Ok(mut m) = V2_SESSIONS.lock() {
+        if let Some(sess) = m.get_mut(sync_id) {
+            sess.imported += n;
+        }
+    }
+}
+
+/// Số tin đã nhập từ phiên `sync_id`.
+pub fn v2_session_imported(sync_id: &str) -> usize {
+    V2_SESSIONS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(sync_id).map(|s| s.imported))
+        .unwrap_or(0)
+}
+
+/// Giải phóng phiên: gửi `cmd 591` với `reason` (đúng `release()` của Zalo PC) rồi xoá state.
+pub fn close_v2_session(sync_id: &str, reason: u8) {
+    if !is_v2_session_open(sync_id) {
+        return;
+    }
+    crate::socket::send_sync_ack_delete(sync_id, reason);
+    remove_sync_v2_session(sync_id);
+}
+
+/// Giải phóng mọi phiên đang mở với cùng `reason`.
+pub fn close_all_v2_sessions(reason: u8) {
+    let ids: Vec<String> = V2_SESSIONS
+        .lock()
+        .map(|m| m.keys().cloned().collect())
+        .unwrap_or_default();
+    for id in ids {
+        close_v2_session(&id, reason);
+    }
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -1542,6 +2150,7 @@ fn load_or_create_identity_key(
     crate::logger::log_sync("ik: đã gen identity key mới + lưu");
     Ok((pubk, privk))
 }
+
 /// Kết quả giải mã metadata Sync V2: session id để đối chiếu với event batch.
 #[derive(Debug, Default)]
 pub struct SyncV2Meta {
@@ -1549,89 +2158,68 @@ pub struct SyncV2Meta {
     pub sender_identity: String,
 }
 
-pub async fn import_sync_v2_meta(s: &Session, url: &str) -> Result<SyncV2Meta> {
+async fn download_sync_v2_blob(s: &Session, url: &str) -> Result<Vec<u8>> {
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let sek = s.zpw_sek.clone().unwrap_or_default();
     let cookie_hdr = format!("zpw_sek={sek}; zpw_uin={uin}");
-
     let resp = s
         .http
         .get(url)
         .header("Cookie", cookie_hdr)
-        .header("User-Agent", "ZaloPC-win32-26.11.12")
+        .header("User-Agent", "ZaloPC-win32-26.11.20")
         .send()
         .await?;
-
     if !resp.status().is_success() {
-        anyhow::bail!("failed to download v2 meta: HTTP {}", resp.status());
+        anyhow::bail!("tải gói đồng bộ thất bại: HTTP {}", resp.status());
     }
+    Ok(resp.bytes().await?.to_vec())
+}
 
-    let bytes = resp.bytes().await?;
-    // wasmtime host (không cần Node.js). Keys phải tồn tại trong bộ nhớ tiến
-    // trình (generate_sync_v2_keys đã chạy trước khi request sync).
-    let keys = current_v2_keys_raw()?;
+/// Tải + giải mã metadata (batchType 2) của phiên `sync_id` bằng `ek` của chính phiên đó,
+/// rồi lưu `sessionRecord` vào phiên để giải mã các gói tin nhắn.
+///
+/// # Errors
+/// Lỗi khi phiên không còn mở, tải hoặc giải mã thất bại.
+pub async fn import_sync_v2_meta(s: &Session, sync_id: &str, url: &str) -> Result<SyncV2Meta> {
+    let (ek_priv, _ek_pub) = V2_SESSIONS
+        .lock()
+        .ok()
+        .and_then(|m| m.get(sync_id).map(|sess| (sess.ek_priv.clone(), sess.ek_pub.clone())))
+        .ok_or_else(|| anyhow::anyhow!("phiên {sync_id} không còn mở"))?;
+    let bytes = download_sync_v2_blob(s, url).await?;
+    let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
     let host = crate::zproto_host::ZprotoHost::load()?;
+    let id = v2_identity(&host, &uin)?;
     let mut session_record: Option<Vec<u8>> = None;
     let mut last: Option<crate::zproto_host::DecryptedMeta> = None;
     for chunk in crate::zproto_host::split_frames(&bytes)? {
-        let m = host.decrypt_metadata(&chunk, &keys.ik_pub, &keys.ik_priv, &keys.ek_priv, session_record.as_deref())?;
+        let m = host.decrypt_metadata(&chunk, &id.ik_pub, &id.ik_priv, &ek_priv, session_record.as_deref())?;
         session_record = Some(m.session_record.clone());
         last = Some(m);
     }
     let m = last.ok_or_else(|| anyhow::anyhow!("metadata rỗng"))?;
-    store_v2_session(&m.session_record);
+    if let Ok(mut map) = V2_SESSIONS.lock() {
+        if let Some(sess) = map.get_mut(sync_id) {
+            sess.session_record = Some(m.session_record.clone());
+            sess.last_activity = std::time::Instant::now();
+        }
+    }
+    SYNC_V2_PENDING_LAST_AT_SECS.store(0, Ordering::SeqCst);
     Ok(SyncV2Meta {
         session_id: m.session_id,
         sender_identity: m.sender_identity,
     })
 }
 
-
-pub fn current_v2_keys() -> Result<SyncV2Keys> {
-    use base64::Engine;
-    let raw = current_v2_keys_raw()?;
-    Ok(SyncV2Keys {
-        ik_pub: base64::engine::general_purpose::STANDARD.encode(&raw.ik_pub),
-        ik_priv: hex_encode(&raw.ik_priv),
-        ek_pub: base64::engine::general_purpose::STANDARD.encode(&raw.ek_pub),
-        ek_priv: hex_encode(&raw.ek_priv),
-    })
-}
-
-fn current_v2_keys_raw() -> Result<SyncV2KeysRaw> {
-    CURRENT_V2_KEYS
+fn v2_session_record(sync_id: &str) -> Result<Vec<u8>> {
+    V2_SESSIONS
         .lock()
         .ok()
-        .and_then(|g| g.clone())
-        .ok_or_else(|| anyhow::anyhow!("chưa có khóa Sync V2 — gọi generate_sync_v2_keys trước"))
+        .and_then(|m| m.get(sync_id).and_then(|s| s.session_record.clone()))
+        .ok_or_else(|| anyhow::anyhow!("phiên {sync_id} chưa có metadata"))
 }
 
-/// Session record của metadata gần nhất (raw bytes, giữ trong bộ nhớ).
-static CURRENT_V2_SESSION: std::sync::Mutex<Option<Vec<u8>>> = std::sync::Mutex::new(None);
-
-fn store_v2_session(session_record: &[u8]) {
-    if let Ok(mut g) = CURRENT_V2_SESSION.lock() {
-        *g = Some(session_record.to_vec());
-    }
-}
-
-fn current_v2_session() -> Result<Vec<u8>> {
-    CURRENT_V2_SESSION
-        .lock()
-        .ok()
-        .and_then(|g| g.clone())
-        .ok_or_else(|| anyhow::anyhow!("chưa giải mã metadata — gọi import_sync_v2_meta trước"))
-}
-/// Đăng ký session Sync V2 đã giải mã xong metadata, key theo sync_id của event.
-/// Batch message chỉ được giải mã khi sync_id của nó đã có metadata — tránh
-/// dùng nhầm session của phiên cũ (#116).
-static SYNC_V2_SESSIONS: std::sync::Mutex<Vec<(String, String)>> =
-    std::sync::Mutex::new(Vec::new());
-
-static ACTIVE_V2_SYNC_ID: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 static SYNC_V2_IMPORTED_COUNT: AtomicUsize = AtomicUsize::new(0);
-static SYNC_V2_LAST_SEEN: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 static SYNC_V2_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 static PENDING_V2_BATCHES: std::sync::Mutex<Vec<(String, String, bool)>> =
     std::sync::Mutex::new(Vec::new());
@@ -1655,21 +2243,12 @@ impl Drop for SyncV2InflightGuard {
     }
 }
 
-pub fn mark_sync_v2_last_seen() {
-    SYNC_V2_LAST_SEEN.store(true, Ordering::SeqCst);
-}
-
-pub fn is_sync_v2_last_seen() -> bool {
-    SYNC_V2_LAST_SEEN.load(Ordering::SeqCst)
-}
-
 pub fn sync_v2_inflight_count() -> usize {
     SYNC_V2_INFLIGHT.load(Ordering::SeqCst)
 }
 
 pub fn reset_sync_v2_imported_count() {
     SYNC_V2_IMPORTED_COUNT.store(0, Ordering::Relaxed);
-    SYNC_V2_LAST_SEEN.store(false, Ordering::SeqCst);
     SYNC_V2_INFLIGHT.store(0, Ordering::SeqCst);
     clear_pending_sync_v2_batches(None);
 }
@@ -1771,16 +2350,6 @@ pub fn sync_v2_imported_count() -> usize {
     SYNC_V2_IMPORTED_COUNT.load(Ordering::Relaxed)
 }
 
-pub fn set_active_v2_sync_id(sync_id: Option<String>) {
-    if let Ok(mut guard) = ACTIVE_V2_SYNC_ID.lock() {
-        *guard = sync_id;
-    }
-}
-
-pub fn active_v2_sync_id() -> Option<String> {
-    ACTIVE_V2_SYNC_ID.lock().ok().and_then(|g| g.clone())
-}
-
 static SYNC_V2_BATCH_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
     std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
 
@@ -1800,17 +2369,13 @@ pub fn reset_for_account_switch() {
     set_last_mobile_sync_status(None);
     set_last_phone_sync_error(None);
     clear_sync_keys();
-    if let Ok(mut g) = CURRENT_V2_KEYS.lock() {
+    if let Ok(mut g) = V2_IDENTITY.lock() {
         *g = None;
     }
-    if let Ok(mut g) = CURRENT_V2_SESSION.lock() {
-        *g = None;
-    }
-    if let Ok(mut m) = SYNC_V2_SESSIONS.lock() {
+    if let Ok(mut m) = V2_SESSIONS.lock() {
         m.clear();
     }
     clear_pending_sync_v2_batches(None);
-    set_active_v2_sync_id(None);
     reset_sync_v2_imported_count();
     if let Ok(mut m) = NOISED_TO_THREAD_ID.lock() {
         m.clear();
@@ -1842,7 +2407,7 @@ pub fn sync_v2_batch_lock() -> &'static tokio::sync::Mutex<()> {
     &SYNC_V2_BATCH_LOCK
 }
 
-/// Ghi nhận ánh xạ `noised_id` <-> `real_thread_id` trả về từ `/api/znoise`.
+/// Ghi nhận ánh xạ `globalId` <-> `real_thread_id` của các partition đã xin.
 pub fn record_sync_v2_partition_map(entries: &[(String, String, bool)]) {
     if let Ok(mut map) = NOISED_TO_THREAD_ID.lock() {
         for (noised_id, real_id, is_group) in entries {
@@ -1886,7 +2451,7 @@ pub fn map_sync_v2_partition_id(raw_part_id: &str) -> (String, Option<bool>) {
 pub fn mark_sync_v2_batch_seen(sync_id: &str, batch_type: u8, url: &str) -> bool {
     let key = format!("{sync_id}:{batch_type}:{url}");
     if let Ok(mut set) = PROCESSED_SYNC_V2_URLS.lock() {
-        if set.len() > 2048 {
+        if set.len() > 8192 {
             set.clear();
         }
         return set.insert(key);
@@ -1894,24 +2459,18 @@ pub fn mark_sync_v2_batch_seen(sync_id: &str, batch_type: u8, url: &str) -> bool
     true
 }
 
-pub fn record_sync_v2_session(sync_id: &str, session_id: &str) {
-    if let Ok(mut m) = SYNC_V2_SESSIONS.lock() {
-        m.retain(|(k, _)| k != sync_id);
-        m.push((sync_id.to_string(), session_id.to_string()));
-    }
-    SYNC_V2_PENDING_LAST_AT_SECS.store(0, Ordering::SeqCst);
-}
-
+/// True khi phiên `sync_id` đã giải mã xong metadata (có `sessionRecord`).
 pub fn has_sync_v2_session(sync_id: &str) -> bool {
-    SYNC_V2_SESSIONS
+    V2_SESSIONS
         .lock()
-        .map(|m| m.iter().any(|(k, _)| k == sync_id))
+        .map(|m| m.get(sync_id).is_some_and(|s| s.session_record.is_some()))
         .unwrap_or(false)
 }
 
+/// Xoá state của phiên (không gửi `cmd 591`; dùng [`close_v2_session`] để gửi).
 pub fn remove_sync_v2_session(sync_id: &str) {
-    if let Ok(mut m) = SYNC_V2_SESSIONS.lock() {
-        m.retain(|(k, _)| k != sync_id);
+    if let Ok(mut m) = V2_SESSIONS.lock() {
+        m.remove(sync_id);
     }
     clear_pending_sync_v2_batches(Some(sync_id));
 }
@@ -3047,37 +3606,61 @@ pub(crate) fn backfill_sync_v2_partition_quotes(
     }
 }
 
-pub async fn import_sync_v2_messages(s: &Session, url: &str, is_last: bool) -> Result<usize> {
-    import_sync_v2_messages_inner(s, url, None, is_last).await
+/// Chu kỳ tối thiểu giữa hai lần ghi bộ nhớ đệm danh sách chat trong lúc nhận gói đồng bộ.
+const SYNC_CACHE_REFRESH_MS: u64 = 4000;
+static SYNC_CACHE_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `true` khi nên ghi lại bộ nhớ đệm danh sách chat / báo giao diện (tối đa mỗi 4 giây).
+pub(crate) fn sync_cache_refresh_due(force: bool) -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = SYNC_CACHE_LAST_MS.load(Ordering::Relaxed);
+    if force || now.saturating_sub(last) >= SYNC_CACHE_REFRESH_MS {
+        SYNC_CACHE_LAST_MS.store(now, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+static SYNC_UI_LAST_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Nhịp báo giao diện nạp lại danh sách chat trong lúc đồng bộ (tối đa mỗi 5 giây).
+pub(crate) fn sync_ui_refresh_due() -> bool {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = SYNC_UI_LAST_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) >= 5000 {
+        SYNC_UI_LAST_MS.store(now, Ordering::Relaxed);
+        return true;
+    }
+    false
+}
+
+pub async fn import_sync_v2_messages(
+    s: &Session,
+    sync_id: &str,
+    url: &str,
+    is_last: bool,
+) -> Result<usize> {
+    import_sync_v2_messages_inner(s, url, sync_id, is_last).await
 }
 
 pub(crate) async fn import_sync_v2_messages_inner(
     s: &Session,
     url: &str,
-    sync_id: Option<&str>,
+    sync_id: &str,
     is_last: bool,
 ) -> Result<usize> {
     let uin = s.login.as_ref().map(|l| l.uin.clone()).unwrap_or_default();
-    let sek = s.zpw_sek.clone().unwrap_or_default();
-    let cookie_hdr = format!("zpw_sek={sek}; zpw_uin={uin}");
-
-    let resp = s
-        .http
-        .get(url)
-        .header("Cookie", cookie_hdr)
-        .header("User-Agent", "ZaloPC-win32-26.11.12")
-        .send()
-        .await?;
-
-    if !resp.status().is_success() {
-        anyhow::bail!("failed to download v2 messages: HTTP {}", resp.status());
-    }
-
-    let bytes = resp.bytes().await?;
+    let session_record = v2_session_record(sync_id)?;
+    let bytes = download_sync_v2_blob(s, url).await?;
     // wasmtime host (không cần Node.js). Multi-chunk: decrypt + unpack từng
     // chunk, nối protobuf bytes lại (đúng luồng HistoryCodec mẫu).
     let host = crate::zproto_host::ZprotoHost::load()?;
-    let session_record = current_v2_session()?;
     let frames = crate::zproto_host::split_frames(&bytes)?;
     if frames.is_empty() {
         anyhow::bail!("gói sync rỗng (không có frame nào)");
@@ -3109,6 +3692,7 @@ pub(crate) async fn import_sync_v2_messages_inner(
     let mut imported = 0;
     for part in partitions {
         let part_msg_count = part.messages.len();
+        let mut part_empty_raw = 0usize;
         let mut part_oa_cards = 0usize;
         let (mut thread_id, is_group_hint) = map_sync_v2_partition_id(&part.id);
         let thread_known = cached_threads.iter().any(|t| t.id == thread_id);
@@ -3166,33 +3750,49 @@ pub(crate) async fn import_sync_v2_messages_inner(
             if sm.raw_json.contains("oa_card") {
                 part_oa_cards += 1;
             } else if sm.raw_json.is_empty() && (mt_num != 0 || att_len > 0) {
-                crate::logger::log_sync(&format!(
-                    "v2_empty_raw tid={} mid={} mt={} clen={} atts={} {}",
-                    thread_id, sm.msg_id, mt_num, content_len, att_len, att0_diag
-                ));
+                // Ghi mẫu đầu tiên của mỗi partition, còn lại chỉ đếm (tránh log phình).
+                if part_empty_raw == 0 {
+                    crate::logger::log_sync(&format!(
+                        "v2_empty_raw tid={} mid={} mt={} clen={} atts={} {}",
+                        thread_id, sm.msg_id, mt_num, content_len, att_len, att0_diag
+                    ));
+                }
+                part_empty_raw += 1;
             }
             decoded_batch.push((sm, cli_id));
         }
         let cached_ref = cached_threads.iter().find(|t| t.id == thread_id);
         backfill_sync_v2_partition_quotes(&mut decoded_batch, cached_ref);
+        // Một transaction cho cả partition (nhanh hơn nhiều so với commit từng tin).
+        let in_tx = store.conn.execute_batch("BEGIN").is_ok();
         for (sm, _) in decoded_batch {
             if store.upsert_message(&sm).unwrap_or(false) {
                 imported += 1;
             }
         }
+        if in_tx {
+            if let Err(e) = store.conn.execute_batch("COMMIT") {
+                let _ = store.conn.execute_batch("ROLLBACK");
+                anyhow::bail!("không lưu được tin đồng bộ: {e}");
+            }
+        }
         crate::logger::log_sync(&format!(
-            "v2_part part={} -> tid={} msgs={} oa_cards={}",
-            part.id, thread_id, part_msg_count, part_oa_cards
+            "v2_part part={} -> tid={} msgs={} oa_cards={} empty_raw={}",
+            part.id, thread_id, part_msg_count, part_oa_cards, part_empty_raw
         ));
     }
 
-    let _ = store.hydrate_threads(&mut cached_threads, 50);
-    crate::chat::save_threads_cache_for(&uin, &cached_threads);
+    // Cập nhật bộ nhớ đệm danh sách chat (3 MB+ JSON) tối đa mỗi vài giây thay vì mỗi gói;
+    // lần cuối của phiên luôn ghi. Bước lưu cuối của lần đồng bộ cũng ghi lại toàn bộ.
+    if sync_cache_refresh_due(is_last) {
+        let _ = store.hydrate_threads(&mut cached_threads, 50);
+        crate::chat::save_threads_cache_for(&uin, &cached_threads);
+    }
 
-    // Không xoá `SYNC_V2_SESSIONS` ngay tại `is_last == true` vì các gói upload
-    // song song có thể tới trễ hơn gói `isLast=1` vài trăm ms; việc dọn session
-    // được thực hiện tập trung ở cuối Phase 1 sau khi gửi `cmd 591`.
-    let _ = (sync_id, is_last);
+    // Không xoá phiên ngay tại `is_last == true` vì các gói upload song song có thể tới
+    // trễ hơn gói `isLast=1` vài trăm ms; bộ điều phối gửi `cmd 591` khi phiên đã xong hẳn.
+    let _ = is_last;
+    add_v2_session_imported(sync_id, imported);
 
     // Keys/session giữ trong bộ nhớ tiến trình (CURRENT_V2_KEYS/_SESSION),
     // không còn file temp sync_v2_*.bin/json của helper JS.

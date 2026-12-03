@@ -24,7 +24,8 @@
 ZepLao is built on, and extends, **[ctdozlite](https://github.com/ctdoteam1110/ctdozlite)** by
 ctdoteam1110. All of the work that talks to Zalo's servers — QR login, WebSocket, encryption,
 history sync, calls — comes from ctdozlite. ZepLao focuses on the multi-account experience,
-installation, auto-updates and bug fixes. See [Credits](#credits).
+installation, auto-updates and bug fixes. See [Credits](#credits) and
+[What ZepLao fixes in phone-history sync](#what-zeplao-fixes-in-phone-history-sync).
 
 The source code is released under the **[MIT License](LICENSE)**. The license covers only the code
 of ZepLao and ctdozlite. It **grants no rights whatsoever to VNG's Zalo software, trademarks or
@@ -98,7 +99,7 @@ Download the latest version from **[Releases](https://github.com/tuancris/zeplao
 
 1. Run `ZepLao-x.y.z-windows-x64-setup.exe`.
 2. If Windows shows **"Windows protected your PC"**, click **More info → Run anyway**. This appears because the installer is not code-signed.
-3. Choose the installer language (**English** or **Tiếng Việt**; it defaults to your Windows language).
+3. If Setup asks whether to continue, click **Yes**. Choose the installer language (**English** or **Tiếng Việt**; it defaults to your Windows language).
 4. Read the disclaimer, accept it, then click **Next → Install**. No admin rights needed.
 
 Portable option: download `ZepLao-x.y.z-windows-x64-portable.zip`, extract it and run `ZepLao.exe`.
@@ -133,6 +134,40 @@ with that account's phone. Switch between accounts from the same menu.
 
 Group and "My Cloud" messages are also fetched from the server, so ZepLao's progress bar may keep
 running after your phone is done.
+
+After the first full sync, pressing **Start sync** again only asks the phone for what is missing
+(time when ZepLao was closed or offline, and conversations from a session that failed last time).
+If nothing is missing, ZepLao finishes immediately without bothering your phone. Use
+**Sync everything again** (*Đồng bộ lại toàn bộ*) in the same screen to request the full history again.
+
+#### What ZepLao fixes in phone-history sync
+
+Syncing old messages is the part of ctdozlite that ZepLao reworked the most. In ctdozlite v0.1.5 the
+Sync V2 request (WebSocket command `590`) is built differently from what Zalo PC sends, and in our
+testing the server never answered it. The phone stayed silent, the app fell back to the older V1
+path after 10 seconds, and the result was "sometimes it works, sometimes it imports 0 messages".
+
+We compared it, field by field, with what Zalo PC 26.11.20 sends during a successful sync:
+
+| | ctdozlite v0.1.5 | Zalo PC 26.11.20 | ZepLao 1.1.8 |
+|---|---|---|---|
+| Conversations per `590` request | **All of them in one request** (~500 → ~40 KB) | 30 | **30** |
+| Order of sessions | One "everything" request | Conversation list → latest 10 chats (100 msgs) → all messages in batches | **Same as Zalo PC** |
+| `ussidx` | Always `0` | 0, 1, 2… | **0, 1, 2…** |
+| Keys | One key pair for everything | One per session | **One per session** |
+| `limit` / `to` | `100000` / same max value for every chat | `2147483647` / last message time of each chat | **Same as Zalo PC** |
+| Wait for the phone | 10 s, then switch to V1 | Up to 15 min | **45 s for first reply, then V1** |
+| Second sync | Full history again (`syncType: 0`) every time | Only missing ranges; skipped if nothing missing | **Only missing ranges; skipped if nothing missing** |
+| Sessions that fail | Lost | Retried | **Retried on the next sync** |
+| Error lines in the log | Cut off when the log grows | — | **Kept in a separate `sync_errors.log`** |
+
+Result on a real account: ctdozlite-based builds (ZepLao ≤ 1.1.6) imported **0 messages** over V2 in
+repeated attempts. ZepLao 1.1.7 imported **157,359 messages** in about 3.5 minutes, entirely over V2,
+with the server acknowledging every `590` request.
+
+<sub>This comparison is based on reading the ctdozlite v0.1.5 source and testing builds derived from
+it on one account with one phone. Results may differ on other accounts, phones or Zalo versions, and
+Zalo can change its protocol at any time. Thanks to ctdozlite for the protocol work this is built on.</sub>
 
 ### 4. Video calls need ffmpeg
 

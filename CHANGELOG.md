@@ -3,6 +3,45 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.8] - 2026-12-03
+
+### Added
+
+- **Incremental phone sync, like Zalo PC.** After the first full sync, ZepLao only asks the phone for
+  missing ranges: time when the app was closed or offline, and conversations from sessions that failed.
+  If nothing is missing, sync finishes immediately without contacting the phone.
+- **Settings → Message sync → Sync everything again** to request the full history on demand.
+- Per-account sync state in `accounts/<uin>_sync_state.json`.
+
+### Fixed
+
+- Conversations in a failed sync session are retried on the next sync instead of being lost.
+- Sync error lines, error codes and the conversations of failed sessions are copied to
+  `sync_errors.log`, so they are no longer lost when `sync_debug.log` is trimmed.
+
+### Performance
+
+- Imported messages are written in batches and the chat list is saved at most every 4 s during sync.
+
+## [1.1.7] - 2026-12-03
+
+### Fixed
+
+- **Phone-history sync (Sync V2) rewritten to match Zalo PC 26.11.20.** The request inherited from
+  ctdozlite put every conversation (~500) into a single `590` command, which the server never answered.
+  ZepLao now follows Zalo PC: conversation list first, then the latest 10 chats, then all messages in
+  sessions of 30 conversations, with increasing `ussidx`, a separate key pair per session,
+  `limit 2147483647`, a per-chat `to` timestamp and `priority 2`. Tested: 157,359 messages imported
+  over V2 in about 3.5 minutes.
+- Waits 45 s for the phone's first reply before falling back to V1 (was 10 s).
+
+## [1.1.6] - 2026-12-03
+
+### Fixed
+
+- The first phone-history sync loads conversation IDs before requesting messages, even when started immediately after QR login.
+- A manual phone-history sync can be requested while the automatic server-history sync is running. The completion message reports how many messages came from the phone.
+
 ## [1.1.5] - 2026-12-03
 
 ### Fixed

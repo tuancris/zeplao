@@ -114,6 +114,44 @@ pub fn send_sync_message_ws_request(payload: &Value) -> bool {
     queue_ws_frame(sync_message_request_frame(payload))
 }
 
+/// Người chờ phản hồi `cmd 590` hiện tại. Zalo PC dùng `reqId: "cmd_590"` cố định cho mọi
+/// yêu cầu nên chỉ chờ được một yêu cầu mỗi lúc; các yêu cầu được gửi tuần tự.
+static SYNC_590_WAITER: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<i64>>> =
+    std::sync::Mutex::new(None);
+static SYNC_590_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
+/// Gửi `cmd 590` và chờ máy chủ trả lời (giống `requestAsyncV2` của Zalo PC).
+/// Trả về `error_code` của phản hồi (`0` = máy chủ đã nhận).
+///
+/// # Errors
+/// Lỗi khi WebSocket chưa kết nối hoặc máy chủ không trả lời trong `timeout`.
+pub async fn request_sync_message_ws(payload: &Value, timeout: Duration) -> Result<i64> {
+    let _turn = SYNC_590_LOCK.lock().await;
+    if !is_connected() {
+        bail!("WebSocket chưa kết nối");
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if let Ok(mut w) = SYNC_590_WAITER.lock() {
+        *w = Some(tx);
+    }
+    if !send_sync_message_ws_request(payload) {
+        if let Ok(mut w) = SYNC_590_WAITER.lock() {
+            *w = None;
+        }
+        bail!("không gửi được lệnh 590 qua WebSocket");
+    }
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(code)) => Ok(code),
+        _ => {
+            if let Ok(mut w) = SYNC_590_WAITER.lock() {
+                *w = None;
+            }
+            bail!("máy chủ không trả lời lệnh 590 sau {}s", timeout.as_secs())
+        }
+    }
+}
+
 /// Encode the V2 sync request with the command-scoped response ID used by Zalo PC.
 pub fn sync_message_request_frame(payload: &Value) -> Vec<u8> {
     let body = json!({
@@ -134,7 +172,8 @@ pub const SYNC_DISPOSE_OUTDATED: u8 = 3;
 /// Lưu ý: `reason` trên wire BẮT BUỘC là số nguyên `0..=3` (`UserCancel=0`, `SyncSuccess=1`,
 /// `Error=2`, `OutDated=3`), gửi chuỗi sẽ bị server từ chối khiến Zalo Mobile treo "Đang đồng bộ tin nhắn...".
 pub fn send_sync_ack_delete(sync_id: &str, reason: u8) -> bool {
-    let req_id = format!("req_591_{}", now_ms());
+    // Zalo PC: ACK_DELETE_SYNC_SESSION nằm trong danh sách lệnh dùng `reqId = "cmd_<cmd>"`.
+    let req_id = format!("cmd_{CMD_SYNC_ACK_DELETE}");
     let body = json!({
         "reqId": req_id,
         "data": {
@@ -783,10 +822,15 @@ async fn run_once(
                     || cmd == CMD_SYNC_MOBILE_WAKE_UP
                 {
                     let code = payload.get("error_code").and_then(Value::as_i64).or(err);
-                    let request_matches = payload.get("reqId").and_then(Value::as_str) == Some("cmd_590");
                     crate::logger::log_sync(&format!(
-                        "Sync WS response: cmd={cmd}, sub={sub_cmd}, code={code:?}, request_matches_590={request_matches}"
+                        "Sync WS response: cmd={cmd}, sub={sub_cmd}, code={code:?}"
                     ));
+                    if cmd == CMD_SYNC_REQUEST {
+                        let waiter = SYNC_590_WAITER.lock().ok().and_then(|mut w| w.take());
+                        if let Some(waiter) = waiter {
+                            let _ = waiter.send(code.unwrap_or(0));
+                        }
+                    }
                 }
                 if tx.send(WsEvent { cmd, sub_cmd, version, payload }).is_err() {
                     return Ok("receiver dropped".into());

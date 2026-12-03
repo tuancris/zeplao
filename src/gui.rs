@@ -932,8 +932,9 @@ pub enum GuiEvent {
         active_threads: usize,
         cancelled: bool,
         error: Option<String>,
-        /// Why the phone (Sync V2) step could not start, captured by the worker for this run.
         phone_error: Option<String>,
+        phone_added: Option<usize>,
+        background: bool,
         warnings: Vec<String>,
     },
     /// Result of pinning/unpinning a single chat message through the group-board API.
@@ -1064,6 +1065,7 @@ fn phone_sync_completion_message(
     cancelled: bool,
     error: Option<&str>,
     phone_error: Option<&str>,
+    phone_added: Option<usize>,
     warnings: &[String],
 ) -> String {
     if let Some(err) = error {
@@ -1077,14 +1079,18 @@ fn phone_sync_completion_message(
         "Đã hoàn tất yêu cầu"
     };
     let phone_note = match phone_error {
-        Some(err) => format!("Không đồng bộ được từ điện thoại: {err}"),
-        None => "Lịch sử điện thoại chưa được tải vào ứng dụng.".to_string(),
+        Some(err) => format!(" Điện thoại: {err}"),
+        None => match phone_added {
+            Some(0) => " Điện thoại không gửi thêm tin nhắn mới.".to_string(),
+            Some(count) => format!(" Đã nhập {count} tin nhắn từ điện thoại."),
+            None => String::new(),
+        },
     };
     let warning_note = warnings
         .first()
         .map(|first| format!(" · {} lỗi tải dữ liệu (vd. {first})", warnings.len()))
         .unwrap_or_default();
-    format!("{prefix}. Cloud/Nhóm: {added} tin mới ({active_threads} hội thoại). {phone_note}{warning_note}")
+    format!("{prefix}. Đã thêm {added} tin ({active_threads} hội thoại).{phone_note}{warning_note}")
 }
 
 #[derive(Debug, Clone)]
@@ -6014,9 +6020,10 @@ impl ZaloGuiApp {
                     cancelled,
                     error,
                     phone_error,
+                    phone_added,
+                    background,
                     warnings,
                 } => {
-                    self.phone_sync_progress = 0.0;
                     if !threads.is_empty() {
                         for nt in threads {
                             let is_pinned = nt.presentation.pinned
@@ -6055,12 +6062,17 @@ impl ZaloGuiApp {
                         self.settings.save();
                         self.persist_threads_async();
                     }
+                    if background && crate::history_sync::PHONE_SYNC_RUNNING.load(std::sync::atomic::Ordering::Acquire) {
+                        continue;
+                    }
+                    self.phone_sync_progress = 0.0;
                     let msg = phone_sync_completion_message(
                         added,
                         active_threads,
                         cancelled,
                         error.as_deref(),
                         phone_error.as_deref(),
+                        phone_added,
                         &warnings,
                     );
                     self.phone_sync_status = msg.clone();

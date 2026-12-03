@@ -30,14 +30,35 @@ async fn main() -> Result<()> {
     for t in threads.iter().take(10) {
         println!("    - {} ({}, group={})", t.name, t.id, t.is_group);
     }
-    let partitions = zalo_rust::chat::resolve_thread_partitions(&s, &threads).await;
+    let mut partitions = zalo_rust::chat::resolve_thread_partitions(&s, &threads).await;
+    if let Some(n) = std::env::var("PROBE_N").ok().and_then(|v| v.parse::<usize>().ok()) {
+        partitions.truncate(n);
+    }
     println!("✓ globalId partitions ({}): {partitions:?}", partitions.len());
 
     // Mở session V2 + gửi 590 với partition thật.
-    let sync_id = zalo_rust::chat::wake_phone_sync_v2(&s).await?;
-    println!("✓ syncId: {sync_id}");
-    let sent = zalo_rust::chat::send_sync_v2_request_with_queries(&s, &sync_id, &partitions)?;
-    println!("✓ 590 đã gửi: {sent}");
+    // Một phiên tin nhắn tối đa 30 hội thoại, đúng như Zalo PC.
+    partitions.truncate(30);
+    let queries: Vec<zalo_rust::chat::SyncV2Query> = partitions
+        .iter()
+        .map(|p| zalo_rust::chat::SyncV2Query {
+            partition: p.clone(),
+            from: 0,
+            to: zalo_rust::chat::SYNC_V2_MAX_TS,
+            limit: zalo_rust::chat::SYNC_V2_NO_LIMIT,
+        })
+        .collect();
+    let temp_key = zalo_rust::history_sync::latest_mobile_temp_key();
+    let sync_id = zalo_rust::chat::request_sync_v2_session(
+        &s,
+        zalo_rust::history_sync::V2Kind::Message,
+        2,
+        &queries,
+        &temp_key,
+        0,
+    )
+    .await?;
+    println!("✓ 590 máy chủ đã nhận, syncId: {sync_id}");
 
     // Nghe tối đa 30s (hoặc dừng sớm ngay khi import xong is_last=true).
     println!("\n--- Nghe phản hồi cho sync {sync_id} ---");
@@ -78,16 +99,15 @@ async fn main() -> Result<()> {
                                     if sid != sync_id { continue; }
                                     if batch_type == 2 {
                                         println!("  → IMPORT META {url}...");
-                                        match zalo_rust::history_sync::import_sync_v2_meta(&s, &url).await {
+                                        match zalo_rust::history_sync::import_sync_v2_meta(&s, &sid, &url).await {
                                             Ok(meta) => {
                                                 println!("  ✓ META OK session={}", meta.session_id);
-                                                zalo_rust::history_sync::record_sync_v2_session(&sid, &meta.session_id);
                                             }
                                             Err(e) => println!("  ✗ META FAIL: {e}"),
                                         }
                                     } else if batch_type == 1 {
                                         println!("  → IMPORT MSG is_last={is_last} {url}...");
-                                        match zalo_rust::history_sync::import_sync_v2_messages(&s, &url, is_last).await {
+                                        match zalo_rust::history_sync::import_sync_v2_messages(&s, &sid, &url, is_last).await {
                                             Ok(n) => {
                                                 println!("  ✓ MSG OK: {n} tin");
                                                 if is_last {

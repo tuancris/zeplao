@@ -19,10 +19,12 @@ AppSupportURL=https://github.com/tuancris/zeplao/issues
 ; Per-user install (%LOCALAPPDATA%\Programs\ZepLao): no admin rights needed,
 ; and the app can update itself because this folder is writable.
 PrivilegesRequired=lowest
+; Show the initial confirmation before SetupLdr starts the wizard process.
+DisableStartupPrompt=no
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
-DisableWelcomePage=no
+DisableWelcomePage=yes
 UsePreviousAppDir=yes
 OutputDir=..\..\dist
 OutputBaseFilename=ZepLao-{#MyAppVersion}-windows-x64-setup
@@ -85,12 +87,13 @@ Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Description: "{cm:Launch
 Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM {#MyAppExeName}"; Flags: runhidden; RunOnceId: "KillZepLao"
 
 [Code]
-// Close a running ZepLao so the exe can be overwritten.
+// Only wait for file handles to close when taskkill stopped a running copy.
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
 begin
-  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, Code);
-  Sleep(800);
+  if Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#MyAppExeName}', '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    if Code = 0 then
+      Sleep(800);
   Result := '';
 end;

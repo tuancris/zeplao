@@ -145,28 +145,75 @@ pub fn log_error(context: &str, err: &str) {
     }
 }
 
-/// Ghi log sync ra file `sync_debug.log` (luôn ghi, kể cả production) để
-/// chẩn đoán đồng bộ điện thoại. Xoay file khi > 1MB.
-pub fn log_sync(msg: &str) {
+/// Kích thước tối đa của `sync_debug.log` trước khi chuyển sang `sync_debug.old.log`.
+const SYNC_LOG_MAX: u64 = 4_000_000;
+/// Kích thước tối đa của `sync_errors.log` (chỉ dòng lỗi + tổng kết, giữ được nhiều ngày).
+const SYNC_ERR_LOG_MAX: u64 = 1_000_000;
+
+static SYNC_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Dòng log quan trọng (lỗi, kế hoạch, tổng kết phiên) cũng được chép sang `sync_errors.log`
+/// để không bị mất khi `sync_debug.log` xoay vòng giữa lúc đồng bộ dài.
+fn is_important_sync_line(msg: &str) -> bool {
+    const KEYS: [&str; 16] = [
+        "FAIL", "lỗi", "Lỗi", "error", "err=", "bị từ chối", "không chạy", "dừng chờ",
+        "V2 kết thúc", "V2 phiên", "V2 kế hoạch", "Sync plan", "Sync worker", "no_missing_ms",
+        "sync_state", "đánh thức",
+    ];
+    !msg.starts_with("v2_part") && !msg.starts_with("v2_empty_raw") && KEYS.iter().any(|k| msg.contains(k))
+}
+
+fn rotate_if_big(path: &std::path::Path, max: u64) {
+    if path.metadata().map(|m| m.len()).unwrap_or(0) > max {
+        let old = path.with_extension("old.log");
+        let _ = std::fs::remove_file(&old);
+        if std::fs::rename(path, &old).is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn append_line(path: &std::path::Path, max: u64, line: &str) -> bool {
     use std::io::Write;
+    rotate_if_big(path, max);
+    match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        Ok(mut f) => f.write_all(line.as_bytes()).is_ok(),
+        Err(_) => false,
+    }
+}
+
+/// Ghi log sync ra file `sync_debug.log` (luôn ghi, kể cả production) để
+/// chẩn đoán đồng bộ điện thoại. Xoay sang `sync_debug.old.log` khi > 4 MB; dòng quan trọng
+/// được chép thêm vào `sync_errors.log`.
+pub fn log_sync(msg: &str) {
+    log_sync_inner(msg, false);
+}
+
+/// Như [`log_sync`] nhưng luôn chép sang `sync_errors.log`.
+pub fn log_sync_error(msg: &str) {
+    log_sync_inner(msg, true);
+}
+
+fn log_sync_inner(msg: &str, important: bool) {
+    // Giờ địa phương để đối chiếu với lúc người dùng bấm (trước đây ghi UTC).
+    let local = chrono::Local::now();
+    let body: String = msg.chars().take(1500).collect();
+    let line = format!("[{}] {}\n", local.format("%m-%d %H:%M:%S"), body);
+    let _guard = SYNC_LOG_LOCK.lock();
     let candidates: [std::path::PathBuf; 2] = [
         std::path::PathBuf::from("sync_debug.log"),
         std::env::temp_dir().join("ctdozlite_sync_debug.log"),
     ];
     for path in &candidates {
-        if path.metadata().map(|m| m.len()).unwrap_or(0) > 1_000_000 {
-            let _ = std::fs::remove_file(path);
-        }
-        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-            let now = crate::login::unix_now();
-            let _ = writeln!(
-                f,
-                "[{:02}:{:02}:{:02}] {}",
-                (now / 3600) % 24,
-                (now / 60) % 60,
-                now % 60,
-                msg.chars().take(500).collect::<String>()
-            );
+        if append_line(path, SYNC_LOG_MAX, &line) {
+            if important || is_important_sync_line(&body) {
+                let err_path = path.with_file_name(if path.starts_with(std::env::temp_dir()) {
+                    "ctdozlite_sync_errors.log"
+                } else {
+                    "sync_errors.log"
+                });
+                let _ = append_line(&err_path, SYNC_ERR_LOG_MAX, &line);
+            }
             return;
         }
     }

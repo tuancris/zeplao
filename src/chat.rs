@@ -11718,96 +11718,127 @@ pub async fn request_phone_sync_with_temp_key(
     Ok(s.maybe_decrypt(resp, s.session_key_bytes()).await)
 }
 
-/// Wake-up điện thoại cho Sync V2 (`cmd 592`). Zalo PC gửi wake-up TRƯỚC, chờ
-/// user xác nhận trên điện thoại, RỒI mới gửi `cmd 590` (xem sync state machine
-/// `waiting_for_mobile_open` → `USER_CONFIRM` → sync trong sync-v2-sub-worker.js).
-/// Gửi 590 quá sớm khiến phone bỏ qua, chỉ hiện "đang đồng bộ" mà không nén.
-/// Trả về `sync_id` để dùng cho [`send_sync_v2_request`].
-pub async fn wake_phone_sync_v2(s: &Session) -> Result<String> {
-    if s.login.is_none() {
-        anyhow::bail!("chưa đăng nhập");
-    }
-    // Đúng Zalo `generateRandomString(32)`: 32 ký tự base62 (A-Za-z0-9),
-    // KHÔNG phải hex. Phone/server validate format, hex bị bỏ qua.
-    let uin = s.login.as_ref().map(|l| l.uin.as_str()).unwrap_or_default();
-    let sync_id = crate::param_cipher::random_base62(32);
-    crate::history_sync::set_active_v2_sync_id(Some(sync_id.clone()));
-    // Sync V2 BẮT BUỘC có keypair thật từ WASM libzproto (host bằng wasmtime,
-    // không cần Node.js). Fail rõ ở đây thay vì gửi request rác.
-    // The loader's error already says how to fix a missing Zalo PC / WASM.
-    crate::history_sync::generate_sync_v2_keys_for(uin)
-        .map_err(|e| anyhow::anyhow!("Không sinh được khóa Sync V2: {e}"))?;
-    crate::logger::log_sync(&format!(
-        "V2 session mở: sync={}",
-        &sync_id.chars().take(8).collect::<String>()
-    ));
-    // KHÔNG gửi 592 ở đây: Zalo chỉ dùng 592 wake-up cho session ĐÃ tồn tại
-    // (shared-worker.js `session.wakeup()`). Lệnh mở màn là 590.
-    Ok(sync_id)
+/// `Number.MAX_SAFE_INTEGER` — Zalo PC dùng làm `to` khi không giới hạn mốc thời gian.
+pub const SYNC_V2_MAX_TS: i64 = 9_007_199_254_740_991;
+/// `2147483647` — `limit` Zalo PC 26.11.20 dùng khi lấy toàn bộ (`fo.a`).
+pub const SYNC_V2_NO_LIMIT: i64 = 2_147_483_647;
+/// `transferBatchSize` của Zalo PC.
+pub const SYNC_V2_BATCH_SIZE: i64 = 2_000;
+
+/// Một query trong `req.queries` của `cmd 590`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncV2Query {
+    pub partition: String,
+    pub from: i64,
+    pub to: i64,
+    pub limit: i64,
 }
 
-/// Tạo payload cho SyncFull v2 request theo đúng Zalo PC (`shared-worker.js:282247` & `314736`).
-/// Khi `partitions` rỗng: gửi `type: "conversation"` với partition `"conversations"`.
-/// Khi `partitions` có phần tử: gửi `type: "message"` với queries tương ứng.
-pub fn build_sync_v2_payload(
-    s: &Session,
+/// Dựng payload `cmd 590` đúng từng trường như `requestSync()` của Zalo PC 26.11.20
+/// (`shared-worker.js`):
+/// `{syncId, syncType: SyncFull(0), ek, ik, toDevice: Mobile(0), tempKey, deviceName,
+///   req: {type, priority, queries: [{partition, from, to, limit}], batchSize: 2000}, ver: 1, ussidx}`.
+///
+/// - `temp_key` chỉ gửi ở phiên ĐẦU TIÊN của mỗi loại dữ liệu; các phiên sau gửi `""`.
+/// - `ussidx` tăng dần 0, 1, 2… trong cùng một lần đồng bộ (`userSyncSessionId`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_sync_v2_request(
+    device_name: &str,
     sync_id: &str,
-    partitions: &[String],
-) -> Result<serde_json::Value> {
-    let temp_key = crate::history_sync::latest_mobile_temp_key();
-    let keys = crate::history_sync::current_v2_keys()
-        .map_err(|_| anyhow::anyhow!("chưa có khóa Sync V2 — gọi wake_phone_sync_v2 trước"))?;
-    let (ik_pub, ek_pub) = (keys.ik_pub, keys.ek_pub);
-
-    // Zalo PC 26.11.12 `shared-worker.js` uses 1_000 for conversations and 100_000 for messages;
-    // keeping limits within i32 prevents mobile JSON/protobuf decoders from rejecting the request.
-    let (req_type, queries) = if partitions.is_empty() {
-        (
-            "conversation",
-            vec![json!({
-                "partition": "",
-                "from": 0,
-                "to": 9_007_199_254_740_991_i64,
-                "limit": 1_000_i64
-            })],
-        )
-    } else {
-        let q: Vec<serde_json::Value> = partitions
-            .iter()
-            .map(|p| {
-                let partition_str = if p.starts_with("oneone/") || p.starts_with("group/") {
-                    p.clone()
-                } else {
-                    format!("oneone/{p}")
-                };
-                json!({
-                    "partition": partition_str,
-                    "from": 0,
-                    "to": 9_007_199_254_740_991_i64,
-                    "limit": 100_000_i64
-                })
-            })
-            .collect();
-        ("message", q)
+    keys: &crate::history_sync::SyncV2Keys,
+    temp_key: &str,
+    kind: crate::history_sync::V2Kind,
+    priority: u8,
+    queries: &[SyncV2Query],
+    ussidx: u32,
+) -> serde_json::Value {
+    let req_type = match kind {
+        crate::history_sync::V2Kind::Conversation => "conversation",
+        crate::history_sync::V2Kind::Message => "message",
     };
-
-    Ok(json!({
+    let q: Vec<serde_json::Value> = queries
+        .iter()
+        .map(|q| {
+            json!({
+                "partition": q.partition,
+                "from": q.from,
+                "to": q.to,
+                "limit": q.limit
+            })
+        })
+        .collect();
+    json!({
         "syncId": sync_id,
-        "syncType": 0, // No.d.SyncFull = 0
-        "ek": ek_pub,
-        "ik": ik_pub,
-        "toDevice": 0, // No.c.Mobile = 0
+        "syncType": 0,
+        "ek": keys.ek_pub,
+        "ik": keys.ik_pub,
+        "toDevice": 0,
         "tempKey": temp_key,
-        "deviceName": s.computer_name,
+        "deviceName": device_name,
         "req": {
             "type": req_type,
-            "priority": 1,
-            "queries": queries,
-            "batchSize": 2000
+            "priority": priority,
+            "queries": q,
+            "batchSize": SYNC_V2_BATCH_SIZE
         },
         "ver": 1,
-        "ussidx": 0
-    }))
+        "ussidx": ussidx
+    })
+}
+
+/// Mở một phiên Sync V2 rồi gửi `cmd 590` và CHỜ máy chủ trả lời (như `requestAsyncV2`
+/// của Zalo PC, timeout 10s). Trả về `sync_id` khi máy chủ nhận yêu cầu (`error_code == 0`).
+///
+/// # Errors
+/// Lỗi khi chưa đăng nhập, không nạp được module đồng bộ, WebSocket chưa mở,
+/// máy chủ không trả lời hoặc trả mã lỗi.
+pub async fn request_sync_v2_session(
+    s: &Session,
+    kind: crate::history_sync::V2Kind,
+    priority: u8,
+    queries: &[SyncV2Query],
+    temp_key: &str,
+    ussidx: u32,
+) -> Result<String> {
+    let Some(login) = s.login.as_ref() else {
+        anyhow::bail!("chưa đăng nhập");
+    };
+    let (sync_id, keys) =
+        crate::history_sync::open_v2_session(&login.uin, kind, queries.len())
+            .map_err(|e| anyhow::anyhow!("Không sinh được khóa Sync V2: {e}"))?;
+    let payload = build_sync_v2_request(
+        &s.computer_name,
+        &sync_id,
+        &keys,
+        temp_key,
+        kind,
+        priority,
+        queries,
+        ussidx,
+    );
+    let short: String = sync_id.chars().take(8).collect();
+    crate::logger::log_sync(&format!(
+        "590 gửi: sync={short} ussidx={ussidx} type={kind:?} priority={priority} queries={} temp_key={} bytes={}",
+        queries.len(),
+        !temp_key.is_empty(),
+        payload.to_string().len()
+    ));
+    match crate::socket::request_sync_message_ws(&payload, std::time::Duration::from_secs(10)).await {
+        Ok(0) => {
+            crate::logger::log_sync(&format!("590 OK: sync={short} ussidx={ussidx}"));
+            Ok(sync_id)
+        }
+        Ok(code) => {
+            crate::history_sync::remove_sync_v2_session(&sync_id);
+            crate::logger::log_sync(&format!("590 bị từ chối: sync={short} code={code}"));
+            anyhow::bail!("máy chủ từ chối yêu cầu đồng bộ (mã {code})")
+        }
+        Err(e) => {
+            crate::history_sync::remove_sync_v2_session(&sync_id);
+            crate::logger::log_sync(&format!("590 FAIL: sync={short} err={e}"));
+            Err(e)
+        }
+    }
 }
 
 /// Gửi yêu cầu đồng bộ tin nhắn qua HTTP endpoint `/api/transfer-sync-v2/request-sync` (cmd `12888`, file domain).
@@ -11852,6 +11883,18 @@ pub async fn request_phone_sync_v2_http(
 /// `getmg-v2` → `groupInfo.globalId` cho nhóm; KHÔNG dùng `/api/znoise` vì `znoise` trả ID khác
 /// khiến iPhone báo `transfer_error` `err=999` cho mọi partition).
 pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<String> {
+    resolve_thread_partitions_with_ids(s, threads)
+        .await
+        .into_iter()
+        .map(|(partition, _)| partition)
+        .collect()
+}
+
+/// Như [`resolve_thread_partitions`] nhưng trả kèm id hội thoại gốc: `(partition, thread_id)`.
+pub async fn resolve_thread_partitions_with_ids(
+    s: &Session,
+    threads: &[Thread],
+) -> Vec<(String, String)> {
     let own_uin = s
         .login
         .as_ref()
@@ -11992,7 +12035,7 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
             continue;
         }
         if let Some(gid) = resolved_users.get(fid) {
-            partitions.push(format!("oneone/{gid}"));
+            partitions.push((format!("oneone/{gid}"), fid.clone()));
             noised_to_real.push((gid.clone(), fid.clone(), false));
         }
     }
@@ -12006,7 +12049,7 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
                     .or_else(|| info_map.get(&format!("g{clean_gid}")))
                 {
                     if let Some(gid) = extract_gid(gval) {
-                        partitions.push(format!("group/{gid}"));
+                        partitions.push((format!("group/{gid}"), orig_tid.clone()));
                         noised_to_real.push((gid, orig_tid.clone(), true));
                     }
                 }
@@ -12018,33 +12061,6 @@ pub async fn resolve_thread_partitions(s: &Session, threads: &[Thread]) -> Vec<S
         crate::history_sync::record_sync_v2_partition_map(&noised_to_real);
     }
     partitions
-}
-
-/// Gửi `cmd 590` (SYNC_MESSAGE.REQUEST) SAU KHI user đã xác nhận trên điện
-/// thoại. Keys phải đã sinh bởi [`wake_phone_sync_v2`] (giữ trong RAM).
-pub fn send_sync_v2_request(s: &Session, sync_id: &str) -> Result<bool> {
-    send_sync_v2_request_with_queries(s, sync_id, &[])
-}
-
-/// Gửi `cmd 590` với queries partition thật (`oneone/<globalNoisedId>` hoặc `group/<globalNoisedId>`).
-/// Chỉ gửi đúng `cmd 590` để mở phiên Sync V2 (không kèm `cmd 592` hay HTTP `/request-sync`).
-pub fn send_sync_v2_request_with_queries(
-    s: &Session,
-    sync_id: &str,
-    noised_ids: &[String],
-) -> Result<bool> {
-    let sync_data = build_sync_v2_payload(s, sync_id, noised_ids)?;
-    crate::logger::log_sync(&format!(
-        "V2 request prepared: thread_partitions={}",
-        noised_ids.len()
-    ));
-    let sent_ws = crate::socket::send_sync_message_ws_request(&sync_data);
-    crate::logger::log_sync(&format!(
-        "590 gửi: sync={} ws_590={}",
-        &sync_id.chars().take(8).collect::<String>(),
-        sent_ws
-    ));
-    Ok(sent_ws)
 }
 
 /// Cancel an active mobile message sync request (`cancelTransferMessage` @ `app.asar:14372356`, cmd `12700`, #68).
@@ -12124,6 +12140,8 @@ pub enum MobileSyncControlEvent {
     SyncV2EmptyDone { sync_id: String },
     /// `act == "transfer_status"` (`status == 2`) — phone went idle/backgrounded.
     SyncV2MobileIdle { sync_id: String },
+    /// `act == "transfer_status"` (`status == 1`) — phone is active on this session.
+    SyncV2MobileActive { sync_id: String },
     SyncV1Status {
         pc_name: String,
         public_key: String,
@@ -12253,6 +12271,7 @@ pub fn extract_mobile_sync_controls(data_node: &Value) -> Vec<MobileSyncControlE
                     .unwrap_or_default()
                     .to_string();
                 match st {
+                    1 => out.push(MobileSyncControlEvent::SyncV2MobileActive { sync_id: sid }),
                     2 => out.push(MobileSyncControlEvent::SyncV2MobileIdle { sync_id: sid }),
                     3 => out.push(MobileSyncControlEvent::WaitingConfirmOnPhone { sync_id: sid }),
                     4 | 5 => out.push(MobileSyncControlEvent::UserConfirmed { sync_id: Some(sid) }),
