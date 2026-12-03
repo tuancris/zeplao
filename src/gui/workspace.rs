@@ -8199,7 +8199,9 @@ impl ZaloGuiApp {
                         }
                     }
                     // 3c. Pending attachment strip (`Ctrl+V` / `Shift+Insert`, drag-and-drop, pickers)
-                    if is_clipboard_paste_triggered(ctx) && self.paste_clipboard_attachments(ctx) {
+                    let paste_requested =
+                        ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_))));
+                    if paste_requested && self.paste_clipboard_attachments(ctx) {
                         // Swallow the text Paste event so the composer does not also receive a file path.
                         ctx.input_mut(|i| {
                             i.events.retain(|e| !matches!(e, egui::Event::Paste(_)));

@@ -656,50 +656,6 @@ pub(super) fn take_folder_pick_result() -> Option<FolderPickDone> {
     FOLDER_PICK_DONE.lock().ok().and_then(|mut g| g.take())
 }
 
-/// Detect `Ctrl+V` or `Shift+Insert` reliably on Windows even when `egui-winit` swallows `Key::V`
-/// because the system clipboard contains an image instead of UTF-8 text.
-pub(super) fn is_clipboard_paste_triggered(ctx: &egui::Context) -> bool {
-    let egui_paste = ctx.input(|i| {
-        (i.modifiers.ctrl && i.key_pressed(Key::V))
-            || (i.modifiers.shift && i.key_pressed(Key::Insert))
-            || i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))
-    });
-
-    #[cfg(target_os = "windows")]
-    {
-        #[link(name = "user32")]
-        extern "system" {
-            fn GetAsyncKeyState(v_key: i32) -> i16;
-        }
-        static WAS_PASTE_DOWN: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
-
-        let is_focused = ctx.input(|i| i.focused);
-        if !is_focused {
-            WAS_PASTE_DOWN.store(false, std::sync::atomic::Ordering::SeqCst);
-            return egui_paste;
-        }
-        let (win32_down, modifier_held) = unsafe {
-            let ctrl = (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0; // VK_CONTROL
-            let v_key = (GetAsyncKeyState(0x56) as u16 & 0x8000) != 0; // 'V'
-            let shift = (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0; // VK_SHIFT
-            let ins = (GetAsyncKeyState(0x2D) as u16 & 0x8000) != 0; // VK_INSERT
-            ((ctrl && v_key) || (shift && ins), ctrl || shift)
-        };
-        if modifier_held {
-            ctx.request_repaint_after(Duration::from_millis(16));
-        }
-        let prev = WAS_PASTE_DOWN.swap(win32_down, std::sync::atomic::Ordering::SeqCst);
-        let edge_triggered = win32_down && !prev;
-        return egui_paste || edge_triggered;
-    }
-
-    #[cfg(not(target_os = "windows"))]
-    {
-        egui_paste
-    }
-}
-
 pub(super) fn finalize_clipboard_rgba_image(
     rgba: image::RgbaImage,
 ) -> Option<(std::path::PathBuf, u32, u32, egui::ColorImage)> {

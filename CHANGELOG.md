@@ -3,6 +3,12 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.9] - 2026-12-03
+
+### Fixed
+
+- A single paste shortcut adds clipboard images or files to the composer only once.
+
 ## [1.1.8] - 2026-12-03
 
 ### Added
