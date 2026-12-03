@@ -12450,10 +12450,19 @@ pub async fn get_hidden_conversations(s: &Session) -> Result<(String, Vec<(Strin
         "{}/api/hiddenconvers/get-all?{}&params={}",
         s.domains.conversation,
         s.common_params(),
-        crate::session::urlencode(&params)
+        // `encoded_params` đã URL-encode sẵn; encode thêm lần nữa khiến server không
+        // giải mã được tham số và trả lỗi → trước đây luôn ra "0 hội thoại ẩn".
+        params
     );
     let resp = s.get(&url).await?;
     let v = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    let code = v.get("error_code").and_then(|c| c.as_i64()).unwrap_or(0);
+    if code != 0 {
+        let msg = v.get("error_message").and_then(|m| m.as_str()).unwrap_or("");
+        crate::logger::log_sync(&format!("hiddenconvers: server lỗi error_code={code} {msg}"));
+        // Trả lỗi để GUI giữ nguyên danh sách ẩn đang có, không bỏ ẩn hàng loạt.
+        anyhow::bail!("hiddenconvers error_code={code}");
+    }
     let data = v.get("data").cloned().unwrap_or(v);
     let data = match data {
         Value::String(raw) => serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null),

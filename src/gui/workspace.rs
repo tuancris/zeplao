@@ -1389,7 +1389,9 @@ impl ZaloGuiApp {
                             if pin_query_matched {
                                 return thread_hidden;
                             }
-                            if query.is_empty() && thread_hidden {
+                            // Giống Zalo PC: hội thoại ẩn chỉ hiện khi gõ đúng mã PIN vào ô
+                            // tìm kiếm (hoặc đã mở khoá trong phiên này), kể cả khi đang tìm theo tên.
+                            if thread_hidden && !self.unlocked_hidden_threads.contains(&t.id) {
                                 return false;
                             }
                             let pass_filter = match self.thread_filter {
@@ -1460,7 +1462,7 @@ impl ZaloGuiApp {
                             let mut hits = Vec::new();
                             // RAM scan trước (nhanh, giữ hành vi cũ).
                             for (t_idx, t) in self.threads.iter().enumerate() {
-                                if self.is_thread_hidden_locked(&t.id, t.presentation.hidden) {
+                                if self.is_thread_hidden(&t.id, t.presentation.hidden) && !self.unlocked_hidden_threads.contains(&t.id) {
                                     continue;
                                 }
                                 for m in t.messages.iter().rev() {
@@ -1497,7 +1499,7 @@ impl ZaloGuiApp {
                                             let t_idx = self.threads.iter().position(|t| t.id == sm.thread_id).unwrap_or(usize::MAX);
                                             if t_idx == usize::MAX { continue; }
                                             let t = &self.threads[t_idx];
-                                            if self.is_thread_hidden_locked(&t.id, t.presentation.hidden) {
+                                            if self.is_thread_hidden(&t.id, t.presentation.hidden) && !self.unlocked_hidden_threads.contains(&t.id) {
                                                 continue;
                                             }
                                             hits.push((t_idx, t.name.clone(), sm.text.clone(), crate::clock::message_time(sm.ts), t.is_group));

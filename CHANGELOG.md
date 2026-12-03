@@ -3,6 +3,13 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.5] - 2026-12-03
+
+### Fixed
+
+- Hidden conversations now sync from Zalo, including hidden groups. If the request fails, ZepLao keeps the previously known hidden list.
+- Locked conversations stay out of the chat list and regular name and message search results. Enter your Zalo PIN in the search box to reveal them.
+
 ## [1.1.4] - 2026-12-03
 
 ### Performance

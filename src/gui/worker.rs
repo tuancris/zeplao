@@ -2774,14 +2774,36 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         }
                                                         match crate::chat::get_hidden_conversations(&s).await {
                                                             Ok((pin_md5, hidden)) => {
-                                                                for t in list.iter_mut() {
-                                                                    if hidden.iter().any(|(id, _)| id == &t.id) {
-                                                                        t.presentation.hidden = true;
+                                                                // Server trả id thô + cờ is_group; id nhóm trong ZepLao
+                                                                // có thể mang tiền tố (g…/group_…), nên so theo id đã bỏ tiền tố.
+                                                                let strip = |x: &str| {
+                                                                    x.trim_start_matches("group_")
+                                                                        .trim_start_matches('g')
+                                                                        .trim_start_matches('G')
+                                                                        .to_string()
+                                                                };
+                                                                let mut ids: Vec<String> = Vec::new();
+                                                                for (hid, hgroup) in &hidden {
+                                                                    let mut matched = false;
+                                                                    for t in list.iter_mut() {
+                                                                        let same = if *hgroup {
+                                                                            t.is_group && strip(&t.id) == strip(hid)
+                                                                        } else {
+                                                                            !t.is_group && t.id == *hid
+                                                                        };
+                                                                        if same {
+                                                                            t.presentation.hidden = true;
+                                                                            ids.push(t.id.clone());
+                                                                            matched = true;
+                                                                        }
+                                                                    }
+                                                                    if !matched {
+                                                                        ids.push(hid.clone());
                                                                     }
                                                                 }
                                                                 let _ = gui_tx_clone.send(GuiEvent::ZaloHiddenSynced {
                                                                     pin_md5,
-                                                                    thread_ids: hidden.into_iter().map(|(id, _)| id).collect(),
+                                                                    thread_ids: ids,
                                                                 });
                                                             }
                                                             Err(e) => crate::logger::log_sync(&format!("hiddenconvers lỗi: {e}")),
