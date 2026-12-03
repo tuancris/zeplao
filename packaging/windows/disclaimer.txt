@@ -1,0 +1,20 @@
+﻿ZepLao - TUYÊN BỐ MIỄN TRỪ TRÁCH NHIỆM
+
+Vui lòng đọc kỹ. Bấm "Tôi đồng ý" nghĩa là bạn đã đọc, hiểu và chấp nhận các điều dưới đây.
+
+1. ZepLao KHÔNG phải sản phẩm của Công ty Cổ phần VNG hay Zalo, không được VNG/Zalo phát triển, tài trợ, chứng thực hay hỗ trợ. "Zalo" và các nhãn hiệu liên quan thuộc về chủ sở hữu tương ứng, chỉ được nhắc tới để mô tả khả năng tương thích.
+
+2. ZepLao là client không chính thức. Zalo có thể coi việc dùng phần mềm bên thứ ba là vi phạm điều khoản sử dụng và có thể hạn chế, tạm khoá hoặc khoá vĩnh viễn tài khoản của bạn. Bạn tự chịu hoàn toàn rủi ro này.
+
+3. Bộ cài này không chứa mã nguồn, module, bộ cài hay tài nguyên của Zalo PC. Tính năng đồng bộ tin nhắn cũ chỉ đọc module có sẵn trong bản Zalo PC mà bạn đã tự cài trên máy.
+
+4. Phần mềm được cung cấp "NGUYÊN TRẠNG" (AS IS), không kèm bất kỳ bảo đảm nào. ZepLao có thể ngừng hoạt động bất cứ lúc nào khi Zalo thay đổi hệ thống.
+
+5. Tác giả và những người đóng góp không chịu trách nhiệm cho bất kỳ thiệt hại nào phát sinh từ việc sử dụng ZepLao, bao gồm mất dữ liệu, mất tin nhắn, tài khoản bị khoá hay gián đoạn kinh doanh.
+
+6. Không dùng ZepLao để gửi tin rác, quấy rối, lừa đảo, thu thập dữ liệu người khác trái phép hoặc vi phạm pháp luật. Bạn chịu trách nhiệm về mọi hoạt động trên tài khoản của mình.
+
+7. ZepLao không có máy chủ riêng và không thu thập dữ liệu. Tin nhắn và phiên đăng nhập chỉ lưu trên máy bạn.
+
+ZepLao được học hỏi và mở rộng từ dự án mã nguồn mở ctdozlite (https://github.com/ctdoteam1110/ctdozlite), giấy phép MIT OR Apache-2.0.
+Mã nguồn ZepLao: https://github.com/tuancris/zeplao

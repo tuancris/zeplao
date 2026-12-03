@@ -1,0 +1,146 @@
+# Push a tag vX.Y.Z (matching Cargo.toml) to build Windows + macOS and publish a GitHub Release.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+
+jobs:
+  version:
+    name: Resolve version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)
+          test -n "$version"
+          if [[ "$GITHUB_REF" == refs/tags/v* && "${GITHUB_REF_NAME#v}" != "$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME khác version $version trong Cargo.toml"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows x64 (setup + portable)
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked
+      - name: Ensure Inno Setup
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+          }
+      - name: Build
+        shell: pwsh
+        run: ./scripts/build-windows.ps1 -NoBump
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            dist/*.exe
+            dist/*.zip
+
+  macos:
+    name: macOS universal (.dmg)
+    needs: version
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Ensure CMake
+        run: command -v cmake >/dev/null 2>&1 || brew install cmake
+      - name: Build
+        run: bash scripts/build-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos
+          path: dist/*.dmg
+
+  publish:
+    name: Publish GitHub Release
+    needs: [version, windows, macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Checksums + latest.json (read by the in-app updater)
+        run: |
+          set -euo pipefail
+          cd assets
+          sha256sum * > SHA256SUMS.txt
+          python3 - <<'PY'
+          import json, os, pathlib, datetime
+          ver = os.environ["VERSION"]
+          repo = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}"
+          tag = f"v{ver}"
+          assets = []
+          for line in pathlib.Path("SHA256SUMS.txt").read_text().splitlines():
+              sha, name = line.split(None, 1)
+              name = name.lstrip("*")
+              assets.append({
+                  "name": name,
+                  "sha256": sha,
+                  "size": pathlib.Path(name).stat().st_size,
+                  "browser_download_url": f"{repo}/releases/download/{tag}/{name}",
+              })
+          pathlib.Path("latest.json").write_text(json.dumps({
+              "schema_version": 1,
+              "version": ver,
+              "tag_name": tag,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "release_url": f"{repo}/releases/tag/{tag}",
+              "assets": assets,
+          }, indent=2) + "\n")
+          PY
+          cat SHA256SUMS.txt
+      - name: Release notes
+        run: |
+          set -euo pipefail
+          {
+            echo '> **ZepLao không phải sản phẩm của VNG/Zalo.** Dùng client không chính thức có thể khiến tài khoản bị hạn chế hoặc khoá. Đọc [tuyên bố miễn trừ trách nhiệm](https://github.com/'"$GITHUB_REPOSITORY"'#tuyên-bố-miễn-trừ-trách-nhiệm) trước khi cài.'
+            echo
+            echo '| Tải về | Dành cho |'
+            echo '|---|---|'
+            echo "| \`ZepLao-$VERSION-windows-x64-setup.exe\` | Windows 10/11, bộ cài |"
+            echo "| \`ZepLao-$VERSION-windows-x64-portable.zip\` | Windows 10/11, chạy không cần cài |"
+            echo "| \`ZepLao-$VERSION-macos-universal.dmg\` | macOS 11+, Apple Silicon và Intel |"
+            echo
+            echo 'Cần cài sẵn [Zalo PC](https://zalo.me/pc) để đồng bộ tin nhắn cũ từ điện thoại.'
+            echo
+            awk -v v="$VERSION" 'index($0, "## [" v "]") == 1 { f = 1; next } f && /^## / { exit } f { print }' CHANGELOG.md
+          } > notes.md
+          cat notes.md
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: ZepLao v${{ env.VERSION }}
+          body_path: notes.md
+          files: assets/*

@@ -1,0 +1,59 @@
+# Build output (không commit: build lại bằng scripts/ hoặc tải ở Releases)
+/target/
+/dist/
+/native/macos/build/
+
+# Dữ liệu tài khoản, phiên đăng nhập, khoá (TUYỆT ĐỐI không commit)
+session.json
+session*.json
+session*.bak
+accounts/
+sync_keys/
+sync_v2_keys.json
+sync_rsa_identity.json
+sync_identity.json
+sync_rsa_priv.pem
+*.pem
+*.key
+*.db
+*.db-shm
+*.db-wal
+threads_cache*.json
+app_settings.json
+app_lock.json
+theme.json
+custom_stickers.json
+autoreply_rules.json
+call_relay.json
+
+# Module và tài nguyên của Zalo: không bao giờ đưa vào repo
+*.wasm
+*.asar
+/web-bundle/
+/zproto/
+
+# Log, cache, dump
+*.log
+*.log.*
+sync_debug/
+/cache/
+/media/
+stickers_cache/
+dump/
+*.flow
+qr.png
+*.tmp
+*.bak
+.env
+
+# Python
+__pycache__/
+*.py[cod]
+
+# OS / editor / agent tooling
+.DS_Store
+Thumbs.db
+*.swp
+.idea/
+.vscode/
+.claude/

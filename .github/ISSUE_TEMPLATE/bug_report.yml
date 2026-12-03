@@ -1,0 +1,36 @@
+name: Báo lỗi
+description: ZepLao chạy sai hoặc bị lỗi
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Đừng đính kèm** `session.json`, thư mục dữ liệu ZepLao hay ảnh chụp có tin nhắn riêng tư.
+        ZepLao không phải sản phẩm của VNG/Zalo: lỗi của Zalo chính chủ vui lòng báo cho Zalo.
+  - type: input
+    id: version
+    attributes:
+      label: Phiên bản ZepLao
+      placeholder: "1.1.0 (Cài đặt → Cập nhật)"
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Hệ điều hành
+      options: [Windows 10, Windows 11, macOS (Apple Silicon), macOS (Intel)]
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: Chuyện gì xảy ra?
+      description: Các bước để lặp lại lỗi, bạn mong đợi gì và thực tế ra sao.
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: Log (nếu có)
+      description: Vài dòng cuối của `sync_debug.log` trong thư mục dữ liệu. Xoá tên, số điện thoại và nội dung tin nhắn trước khi dán.
+      render: text
