@@ -1,30 +1,32 @@
-# Nhật ký thay đổi
+# Changelog
 
-Định dạng theo [Keep a Changelog](https://keepachangelog.com/vi/1.1.0/). Phiên bản theo [SemVer](https://semver.org/lang/vi/).
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
+follows [Semantic Versioning](https://semver.org/).
 
 ## [1.1.0] - 2026-12-03
 
-Bản công khai đầu tiên của ZepLao, học hỏi và mở rộng từ
+First public release of ZepLao, built on and extending
 [ctdozlite](https://github.com/ctdoteam1110/ctdozlite) v0.1.5.
 
-### Thay đổi so với ctdozlite
+### Changes from ctdozlite
 
-- **Tên và nhận diện:** app đổi tên thành ZepLao, có biểu tượng chữ Z mới.
-- **Thư mục dữ liệu:** `%LOCALAPPDATA%\ZepLao` trên Windows và `~/Library/Application Support/ZepLao` trên macOS, nên exe đặt ở đâu cũng được và cập nhật không đụng vào dữ liệu.
-- **Bộ cài Windows tiếng Việt** (Inno Setup), không cần quyền Admin, có trang tuyên bố miễn trừ trách nhiệm.
-- **Cập nhật:** đọc GitHub Releases của ZepLao. Trên máy build, bản build local được ưu tiên.
-- **Đồng bộ tin nhắn cũ từ điện thoại:**
-  - Đọc module đồng bộ trực tiếp từ Zalo PC bản mới (đóng gói trong `app.asar`).
-  - Gói đồng bộ về muộn vẫn được nạp. Gói không mở được thì báo máy chủ xoá, không bị gửi lại mãi.
-  - Khoá đồng bộ lưu tách khỏi thư mục tài khoản nên không mất khi đăng xuất.
-  - Đọc được định dạng sao lưu ZDB4.0 bản 1.
-  - Chỉ theo dõi đúng phiên đồng bộ đang chạy, không đóng nhầm phiên của thiết bị khác.
-  - Log chi tiết hơn cho từng bước đồng bộ.
-- **Đăng nhập:** mã QR hiện ngay, không còn chờ tác vụ của tài khoản cũ (có lúc tới 2 phút).
-- **Tin nhắn thoại** phát ngay trong khung chat, bấm lần nữa để dừng. Tin thoại cũ không còn bị nhận nhầm thành video.
-- **Giao diện:** nút gọi video dạng biểu tượng camera; làm lại hộp thoại Đăng xuất và Cập nhật.
-- **Sửa lỗi khởi động lại sau cập nhật:** bản mới chờ bản cũ thoát hẳn rồi mới mở.
+- **Name and branding:** the app is renamed ZepLao, with a new "Z" icon.
+- **Data folder:** `%LOCALAPPDATA%\ZepLao` on Windows and `~/Library/Application Support/ZepLao` on macOS, so the executable can live anywhere and updates never touch your data.
+- **Windows installer** (Inno Setup, English and Vietnamese UI with a language picker), no admin rights required, with a disclaimer page.
+- **Updates:** checks ZepLao's GitHub Releases. On the build machine, local builds take priority.
+- **Syncing old messages from the phone:**
+  - Reads the sync module directly from newer Zalo PC versions (packed inside `app.asar`).
+  - Late-arriving sync packages are still imported. Packages that cannot be decrypted are deleted on the server instead of being re-sent forever.
+  - Sync keys are stored outside the account folder, so logging out no longer loses them.
+  - Supports the ZDB4.0 version 1 backup format.
+  - Only tracks the sync session it started; no longer closes sessions belonging to other devices.
+  - More detailed logging for every sync step.
+- **Login:** the QR code appears immediately instead of waiting (sometimes up to 2 minutes) for the previous account's tasks.
+- **Voice messages** play inline in the chat; click again to stop. Old voice messages are no longer misdetected as videos.
+- **UI:** camera icon button for video calls; redesigned Log out and Update dialogs.
+- **Restart-after-update fix:** the new version waits for the old one to exit fully before starting.
+- **License:** distributed under the MIT License (ctdozlite is MIT OR Apache-2.0; ZepLao uses the MIT option).
 
-### Không kèm theo
+### Not included
 
-- Không đóng gói module, mã nguồn hay tài nguyên của Zalo PC. Đồng bộ tin nhắn cũ cần Zalo PC đã cài trên máy.
+- No Zalo PC modules, source code or assets are bundled. Syncing old messages requires Zalo PC to be installed on the machine.

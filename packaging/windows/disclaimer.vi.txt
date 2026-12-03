@@ -1,6 +1,6 @@
 ﻿ZepLao - TUYÊN BỐ MIỄN TRỪ TRÁCH NHIỆM
 
-Vui lòng đọc kỹ. Bấm "Tôi đồng ý" nghĩa là bạn đã đọc, hiểu và chấp nhận các điều dưới đây.
+Vui lòng đọc kỹ. Khi cài đặt hoặc sử dụng ZepLao, bạn xác nhận đã đọc, hiểu và chấp nhận các điều dưới đây.
 
 1. ZepLao KHÔNG phải sản phẩm của Công ty Cổ phần VNG hay Zalo, không được VNG/Zalo phát triển, tài trợ, chứng thực hay hỗ trợ. "Zalo" và các nhãn hiệu liên quan thuộc về chủ sở hữu tương ứng, chỉ được nhắc tới để mô tả khả năng tương thích.
 
@@ -16,5 +16,5 @@ Vui lòng đọc kỹ. Bấm "Tôi đồng ý" nghĩa là bạn đã đọc, hi�
 
 7. ZepLao không có máy chủ riêng và không thu thập dữ liệu. Tin nhắn và phiên đăng nhập chỉ lưu trên máy bạn.
 
-ZepLao được học hỏi và mở rộng từ dự án mã nguồn mở ctdozlite (https://github.com/ctdoteam1110/ctdozlite), giấy phép MIT OR Apache-2.0.
+ZepLao được học hỏi và mở rộng từ dự án mã nguồn mở ctdozlite (https://github.com/ctdoteam1110/ctdozlite), giấy phép MIT.
 Mã nguồn ZepLao: https://github.com/tuancris/zeplao

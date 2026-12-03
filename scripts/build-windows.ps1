@@ -64,8 +64,9 @@ Copy-Item $exe (Join-Path $dist "ZepLao-$version-windows-x64-portable.exe") -For
 $zipStage = Join-Path $dist 'zip-stage'
 New-Item -ItemType Directory -Force -Path $zipStage | Out-Null
 Copy-Item $exe (Join-Path $zipStage 'ZepLao.exe') -Force
-Copy-Item (Join-Path $root 'LICENSE-MIT'), (Join-Path $root 'LICENSE-APACHE') $zipStage -Force
-Copy-Item (Join-Path $root 'packaging\windows\disclaimer.txt') (Join-Path $zipStage 'DISCLAIMER.txt') -Force
+Copy-Item (Join-Path $root 'LICENSE') (Join-Path $zipStage 'LICENSE.txt') -Force
+Copy-Item (Join-Path $root 'packaging\windows\disclaimer.en.txt') (Join-Path $zipStage 'DISCLAIMER.txt') -Force
+Copy-Item (Join-Path $root 'packaging\windows\disclaimer.vi.txt') (Join-Path $zipStage 'DISCLAIMER.vi.txt') -Force
 Compress-Archive -Path (Join-Path $zipStage '*') -DestinationPath (Join-Path $dist "ZepLao-$version-windows-x64-portable.zip") -Force
 Remove-Item $zipStage -Recurse -Force
 

@@ -6,7 +6,7 @@ authors = ["ZepLao contributors", "TIPC1110 (ctdozlite)", "Đỗ Thành (thanhdo
 description = "ZepLao - unofficial native multi-account messaging client compatible with Zalo (Windows, macOS). Not affiliated with VNG/Zalo. Based on ctdozlite."
 homepage = "https://github.com/tuancris/zeplao"
 repository = "https://github.com/tuancris/zeplao"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 default-run = "ZepLao"
 
 [patch.crates-io]

@@ -5026,14 +5026,14 @@ impl ZaloGuiApp {
                                                         });
                                                     }
 
-                                                    // Upstream credit required by the MIT/Apache-2.0 licences.
+                                                    // Upstream credit (ctdozlite, used under the MIT licence).
                                                     ui.add_space(12.0);
                                                     ui.separator();
                                                     ui.add_space(4.0);
                                                     ui.add(
                                                         egui::Label::new(
                                                             RichText::new(
-                                                                "Không phải sản phẩm của VNG/Zalo · Dựa trên mã nguồn mở ctdozlite (MIT/Apache-2.0)",
+                                                                "Không phải sản phẩm của VNG/Zalo · Dựa trên mã nguồn mở ctdozlite (MIT)",
                                                             )
                                                             .size(10.5)
                                                             .color(pal.text_muted),

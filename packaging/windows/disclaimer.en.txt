@@ -1,0 +1,20 @@
+﻿ZepLao - DISCLAIMER
+
+Please read carefully. By installing or using ZepLao you confirm that you have read, understood and agree to the following.
+
+1. ZepLao is NOT a product of VNG Corporation or Zalo and is not developed, sponsored, endorsed or supported by VNG/Zalo. "Zalo" and related trademarks belong to their respective owners and are mentioned only to describe compatibility.
+
+2. ZepLao is an unofficial client. Zalo may treat the use of third-party software as a violation of its terms of service and may restrict, suspend or permanently lock your account. You bear this risk entirely.
+
+3. This installer contains no Zalo PC source code, modules, installers or assets. The message-history sync feature only reads the module already present in the copy of Zalo PC you installed yourself.
+
+4. The software is provided "AS IS", without warranty of any kind. ZepLao may stop working at any time when Zalo changes its systems.
+
+5. The authors and contributors are not liable for any damage arising from the use of ZepLao, including loss of data or messages, locked accounts or business interruption.
+
+6. Do not use ZepLao to send spam, harass, defraud, collect other people's data without authorization, or break the law. You are responsible for all activity on your account.
+
+7. ZepLao has no server and collects no data. Messages and login sessions are stored only on your computer.
+
+ZepLao is built on and extends the open-source project ctdozlite (https://github.com/ctdoteam1110/ctdozlite), used under the MIT License.
+ZepLao source code: https://github.com/tuancris/zeplao

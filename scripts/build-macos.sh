@@ -66,8 +66,9 @@ plutil -replace CFBundleShortVersionString -string "$VER" "$APP/Contents/Info.pl
 plutil -replace CFBundleVersion -string "$VER" "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 cp "$WORK/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
-cp LICENSE-MIT LICENSE-APACHE "$APP/Contents/Resources/"
-cp packaging/windows/disclaimer.txt "$APP/Contents/Resources/DISCLAIMER.txt"
+cp LICENSE "$APP/Contents/Resources/LICENSE.txt"
+cp packaging/windows/disclaimer.en.txt "$APP/Contents/Resources/DISCLAIMER.txt"
+cp packaging/windows/disclaimer.vi.txt "$APP/Contents/Resources/DISCLAIMER.vi.txt"
 xattr -cr "$APP" || true
 # Ad-hoc signature (no Apple Developer ID): users confirm the first launch in Privacy & Security.
 codesign --force --sign - "$APP/Contents/Helpers/DailyNotifier.app"

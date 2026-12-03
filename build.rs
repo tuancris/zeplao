@@ -197,7 +197,7 @@ fn build_vs_version_info(pkg_ver: &str) -> Vec<u8> {
         ("FileDescription", "ZepLao - Zalo nhiều tài khoản"),
         ("FileVersion", ver_quad.as_str()),
         ("InternalName", "ZepLao.exe"),
-        ("LegalCopyright", "Copyright (c) 2026 ctdoteam1110 (MIT OR Apache-2.0)"),
+        ("LegalCopyright", "Copyright (c) 2026 ZepLao contributors, ctdoteam1110 (MIT)"),
         ("OriginalFilename", "ZepLao.exe"),
         ("ProductName", "ZepLao"),
         ("ProductVersion", pkg_ver),
