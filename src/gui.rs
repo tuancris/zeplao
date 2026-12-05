@@ -3833,6 +3833,10 @@ impl ZaloGuiApp {
 
     /// Return whether the window is effectively focused (always false while locked).
     pub(super) fn effective_window_focused(&self, ctx: &egui::Context) -> bool {
+        #[cfg(target_os = "macos")]
+        if mac_window_occluded(ctx) || !window_badge::app_is_active() {
+            return false;
+        }
         combine_effective_focus(ctx.input(|i| i.focused), self.app_locked)
     }
 
@@ -4115,12 +4119,19 @@ impl ZaloGuiApp {
                 GuiEvent::ThreadsUpdated(updates) | GuiEvent::LiveThreadsUpdated(updates) => {
                     let parked = self.is_parked_in_windows_tray();
                     let parked_live = parked && live_delivery;
+                    let mac_live = cfg!(target_os = "macos") && live_delivery;
                     if !parked {
                         ensure_cjk_font(ctx, thread_texts(&updates));
                     }
                     if self.is_logged_in && !updates.is_empty() {
                         self.flush_group_note_pending();
-                        let prev_selected = self.threads.get(self.selected_thread_index).cloned();
+                        let prev_selected = self.threads.get(self.selected_thread_index).map(|thread| Thread {
+                            id: thread.id.clone(),
+                            name: thread.name.clone(),
+                            avatar: thread.avatar.clone(),
+                            is_group: thread.is_group,
+                            ..Thread::default()
+                        });
                         let live_ids: HashSet<String> = self
                             .threads
                             .iter()
@@ -4198,7 +4209,8 @@ impl ZaloGuiApp {
                                         );
                                     }
                                 }
-                                let live_unread = parked_live.then(|| {
+                                let live_without_history = mac_live && was_empty && seen.is_empty();
+                                let live_unread = (parked_live || live_without_history).then(|| {
                                     nt.messages
                                         .iter()
                                         .filter(|m| {
@@ -4223,6 +4235,7 @@ impl ZaloGuiApp {
                                 if was_empty
                                     && existing.unread.last_seen_id.is_none()
                                     && !parked_live
+                                    && !live_without_history
                                 {
                                     if !parked {
                                         let _ = advance_thread_read_point(existing);
@@ -4412,7 +4425,7 @@ impl ZaloGuiApp {
                                         );
                                     }
                                 }
-                                if seen.is_empty() && !parked_live {
+                                if seen.is_empty() && !parked_live && !mac_live {
                                     if !parked {
                                         let _ = advance_thread_read_point(&mut nt);
                                     }

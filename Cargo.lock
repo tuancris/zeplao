@@ -6208,7 +6208,7 @@ dependencies = [
 
 [[package]]
 name = "zeplao"
-version = "1.1.13"
+version = "1.1.14"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -6231,6 +6231,7 @@ dependencies = [
  "libc",
  "lzma-rs",
  "md-5",
+ "memmap2",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
@@ -6248,6 +6249,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tempfile",
  "tokio",
  "tokio-tungstenite",
  "wasmtime",

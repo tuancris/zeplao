@@ -1456,6 +1456,22 @@ pub(super) fn render_toggle_switch(
 }
 
 static CJK_LOADED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+fn macos_cjk_font() -> Option<egui::FontData> {
+    static FONT: std::sync::OnceLock<Option<memmap2::Mmap>> = std::sync::OnceLock::new();
+    let bytes = FONT.get_or_init(|| {
+        ["/System/Library/Fonts/PingFang.ttc", "/System/Library/Fonts/Hiragino Sans GB.ttc"]
+            .into_iter()
+            .find_map(|path| {
+                let file = std::fs::File::open(path).ok()?;
+                // Apple ships these files on the read-only system volume. The map lives for the
+                // process lifetime, and egui can borrow it without copying the font collection.
+                unsafe { memmap2::Mmap::map(&file).ok() }
+            })
+    }).as_ref()?;
+    Some(egui::FontData::from_static(bytes))
+}
 static ACTIVE_FONT_CHOICE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 pub(crate) fn is_cjk(c: char) -> bool {
@@ -1629,18 +1645,24 @@ pub(super) fn build_fonts(ctx: &egui::Context, font_choice: &str, with_cjk: bool
     }
 
     // 4. Optional CJK (Chinese / Japanese / Korean) system font fallback (#5, #6)
+    #[cfg(target_os = "macos")]
+    if with_cjk {
+        if let Some(font) = macos_cjk_font() {
+            fonts.font_data.insert("cjk_font".to_owned(), font);
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
     let cjk_candidates = [
         "C:\\Windows\\Fonts\\msyh.ttc",
         "C:\\Windows\\Fonts\\simsun.ttc",
         "C:\\Windows\\Fonts\\malgun.ttf",
         "C:\\Windows\\Fonts\\YuGothR.ttc",
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/google-noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
         "/usr/share/fonts/wqy-zenhei/wqy-zenhei.ttc",
     ];
+    #[cfg(not(target_os = "macos"))]
     for path in cjk_candidates.into_iter().filter(|_| with_cjk) {
         if let Ok(font_data) = std::fs::read(path) {
             fonts

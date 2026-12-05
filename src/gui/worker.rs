@@ -5818,6 +5818,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
 /// ZepLao local update feed (same idea as Map AI): `scripts/build-windows.ps1` copies the new
 /// `ZepLao-<version>.exe` into `%LOCALAPPDATA%\ZepLao\updates` and writes `latest-version`
 /// last, so the app never sees a version whose exe is still being copied.
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn local_update_feed() -> std::path::PathBuf {
     std::env::var_os("LOCALAPPDATA")
         .map(std::path::PathBuf::from)
@@ -5830,6 +5831,7 @@ pub(crate) fn local_update_feed() -> std::path::PathBuf {
 pub(crate) const LOCAL_FEED_SCHEME: &str = "local-feed:";
 
 /// Check the local feed for a newer build. Cheap (one tiny file read), so it can poll often.
+#[cfg(not(target_os = "macos"))]
 fn check_local_feed() -> Result<UpdateCheckResult, String> {
     let current_ver = env!("CARGO_PKG_VERSION").to_string();
     let feed = local_update_feed();
@@ -5896,7 +5898,9 @@ pub(crate) async fn fetch_github_latest_release() -> Result<UpdateCheckResult, S
 
 /// Like [`fetch_github_latest_release`]; `force` skips the cache (user pressed "Kiểm tra").
 pub(crate) async fn fetch_latest_release(force: bool) -> Result<UpdateCheckResult, String> {
+    #[cfg(not(target_os = "macos"))]
     let local = check_local_feed();
+    #[cfg(not(target_os = "macos"))]
     if local.as_ref().is_ok_and(|r| r.has_update) {
         return local;
     }
@@ -5913,6 +5917,9 @@ pub(crate) async fn fetch_latest_release(force: bool) -> Result<UpdateCheckResul
     if let Ok(mut guard) = REMOTE.lock() {
         *guard = Some((std::time::Instant::now(), remote.clone()));
     }
+    #[cfg(target_os = "macos")]
+    return remote;
+    #[cfg(not(target_os = "macos"))]
     match (&remote, local) {
         // Offline or no release yet: report "up to date" from the local check instead of an error.
         (Err(_), Ok(local)) => Ok(local),
@@ -6024,9 +6031,55 @@ async fn fetch_remote_release() -> Result<UpdateCheckResult, String> {
     })
 }
 
+#[cfg(target_os = "macos")]
+async fn apply_github_release_update(
+    download_url: &str,
+    asset_name: &str,
+    target_version: &str,
+    expected_sha256: Option<&str>,
+    gui_tx: &GuiTx,
+    ctx: &egui::Context,
+) -> Result<bool, String> {
+    let client = reqwest::Client::builder()
+        .user_agent(format!("ZepLao/{target_version}"))
+        .timeout(Duration::from_secs(240))
+        .build()
+        .map_err(|e| format!("Khởi tạo HTTP client thất bại: {e}"))?;
+
+    let req = crate::updater::DownloadRequest {
+        url: download_url,
+        asset_name,
+        expected_sha256,
+        expected_size: None,
+        limits: crate::updater::DownloadLimits::default(),
+    };
+
+    if !asset_name.ends_with(".dmg") {
+        return Err("Bản cập nhật macOS cần gói DMG của ZepLao.".into());
+    }
+    let stage = tokio::task::spawn_blocking(crate::updater::macos::UpdateStage::current)
+        .await
+        .map_err(|e| e.to_string())??;
+    let mut file = tokio::fs::File::create(stage.image_path())
+        .await
+        .map_err(|e| e.to_string())?;
+    crate::updater::download_release_to_file(&client, &req, &mut file, |downloaded, total| {
+        let _ = gui_tx.send(GuiEvent::UpdateDownloadProgress { downloaded, total });
+        ctx.request_repaint();
+    })
+    .await?;
+    drop(file);
+    let version = target_version.to_owned();
+    tokio::task::spawn_blocking(move || stage.install(&version))
+        .await
+        .map_err(|e| e.to_string())??;
+    Ok(true)
+}
+
 /// Stream-download the release asset from GitHub Releases with real-time progress reporting,
 /// verify binary integrity (PE/ELF magic + SHA-256 checksum when provided) via [`crate::updater`],
 /// and atomically replace the running executable in-place with automatic rollback on failure.
+#[cfg(not(target_os = "macos"))]
 async fn apply_github_release_update(
     download_url: &str,
     asset_name: &str,
@@ -6154,14 +6207,6 @@ async fn apply_github_release_update(
             #[cfg(target_os = "windows")]
             {
                 std::process::Command::new(installer_path)
-                    .spawn()
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            }
-            #[cfg(target_os = "macos")]
-            {
-                std::process::Command::new("open")
-                    .arg(installer_path)
                     .spawn()
                     .map(|_| ())
                     .map_err(|e| e.to_string())

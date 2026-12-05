@@ -3,6 +3,17 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.14] - 2026-12-05
+
+### Fixed
+
+- Install in-app macOS updates in place and reopen ZepLao without opening Finder.
+- Update the macOS Dock badge for live messages in new conversations, even with notification alerts disabled.
+
+### Changed
+
+- Map the macOS system CJK fallback font from disk and avoid cloning chat history during incoming message merges.
+
 ## [1.1.13] - 2026-12-05
 
 ### Changed

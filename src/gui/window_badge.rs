@@ -11,9 +11,16 @@ pub(super) fn set_dock(unread: usize) {
         };
         objc2_foundation::NSString::from_str(&text)
     });
-    objc2_app_kit::NSApplication::sharedApplication(main_thread)
-        .dockTile()
-        .setBadgeLabel(label.as_deref());
+    let tile = objc2_app_kit::NSApplication::sharedApplication(main_thread).dockTile();
+    tile.setBadgeLabel(label.as_deref());
+    tile.display();
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn app_is_active() -> bool {
+    objc2::MainThreadMarker::new().is_some_and(|main_thread| {
+        objc2_app_kit::NSApplication::sharedApplication(main_thread).isActive()
+    })
 }
 
 #[cfg(windows)]

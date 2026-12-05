@@ -6,6 +6,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::io::AsyncWriteExt as _;
+
+#[cfg(target_os = "macos")]
+pub(crate) mod macos;
 
 /// Resource limits for one release asset.
 #[derive(Clone, Copy)]
@@ -128,6 +132,26 @@ pub fn verify_asset_integrity(
 pub async fn download_release(
     client: &reqwest::Client,
     request: &DownloadRequest<'_>,
+    progress: impl FnMut(u64, u64),
+) -> Result<Vec<u8>, String> {
+    transfer_release(client, request, None, progress).await
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) async fn download_release_to_file(
+    client: &reqwest::Client,
+    request: &DownloadRequest<'_>,
+    file: &mut tokio::fs::File,
+    progress: impl FnMut(u64, u64),
+) -> Result<(), String> {
+    transfer_release(client, request, Some(file), progress).await?;
+    file.sync_all().await.map_err(|e| e.to_string())
+}
+
+async fn transfer_release(
+    client: &reqwest::Client,
+    request: &DownloadRequest<'_>,
+    mut file: Option<&mut tokio::fs::File>,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<Vec<u8>, String> {
     validate_asset_name(request.asset_name)?;
@@ -162,6 +186,7 @@ pub async fn download_release(
         }
         let total = request.expected_size.or(length).unwrap_or(0);
         let mut bytes = Vec::new();
+        let mut actual = 0u64;
         let mut hasher = Sha256::new();
         let mut last_progress = std::time::Instant::now();
         while let Some(chunk) = response
@@ -169,17 +194,23 @@ pub async fn download_release(
             .await
             .map_err(|e| format!("Ngắt kết nối khi đang tải cập nhật: {e}"))?
         {
-            if (chunk.len() as u64) > limits.max_bytes.saturating_sub(bytes.len() as u64) {
+            if (chunk.len() as u64) > limits.max_bytes.saturating_sub(actual) {
                 return Err("Gói cập nhật vượt giới hạn dung lượng".into());
             }
             hasher.update(&chunk);
-            bytes.extend_from_slice(&chunk);
+            actual += chunk.len() as u64;
+            if let Some(file) = file.as_deref_mut() {
+                file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+                let header_left = 8usize.saturating_sub(bytes.len());
+                bytes.extend_from_slice(&chunk[..chunk.len().min(header_left)]);
+            } else {
+                bytes.extend_from_slice(&chunk);
+            }
             if last_progress.elapsed() >= Duration::from_millis(80) {
-                progress(bytes.len() as u64, total);
+                progress(actual, total);
                 last_progress = std::time::Instant::now();
             }
         }
-        let actual = bytes.len() as u64;
         if actual < limits.min_bytes {
             return Err("Gói cập nhật tải về quá nhỏ".into());
         }
