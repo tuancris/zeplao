@@ -39,7 +39,9 @@ Requires Xcode Command Line Tools (`xcode-select --install`) and CMake (`brew in
 ```bash
 rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo run --release --bin ZepLao      # run locally
-./scripts/build-macos.sh              # creates dist/ZepLao-<version>-macos-universal.dmg
+python3 -m venv target/dmg-venv
+target/dmg-venv/bin/python -m pip install dmgbuild==1.6.7
+DMGBUILD_BIN="$PWD/target/dmg-venv/bin/dmgbuild" bash scripts/build-macos.sh
 ```
 
 The app is only ad-hoc signed (no Apple Developer ID), so the first launch must be approved in

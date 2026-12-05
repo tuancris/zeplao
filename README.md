@@ -245,7 +245,7 @@ cd zeplao
 cargo run --release --bin ZepLao
 ```
 
-Installers: `scripts\build-windows.ps1` on Windows, `./scripts/build-macos.sh` on macOS.
+Installers: `scripts\build-windows.ps1` on Windows, `bash scripts/build-macos.sh` on macOS.
 Details in [docs/BUILDING.md](docs/BUILDING.md); release process in [docs/RELEASING.md](docs/RELEASING.md).
 
 ## Contributing

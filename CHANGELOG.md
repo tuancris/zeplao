@@ -3,6 +3,13 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.10] - 2026-12-05
+
+### Fixed
+
+- The macOS installer places ZepLao on the left and Applications on the right, with a drag arrow between them.
+- The mounted installer uses the ZepLao icon in Finder and on the desktop.
+
 ## [1.1.9] - 2026-12-03
 
 ### Fixed

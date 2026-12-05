@@ -71,7 +71,10 @@ jobs:
       - name: Ensure CMake
         run: command -v cmake >/dev/null 2>&1 || brew install cmake
       - name: Build
-        run: bash scripts/build-macos.sh
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dmg-venv"
+          "$RUNNER_TEMP/dmg-venv/bin/python" -m pip install dmgbuild==1.6.7
+          DMGBUILD_BIN="$RUNNER_TEMP/dmg-venv/bin/dmgbuild" bash scripts/build-macos.sh
       - uses: actions/upload-artifact@v4
         with:
           name: macos

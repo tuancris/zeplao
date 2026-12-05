@@ -2,7 +2,7 @@
 # Build ZepLao for macOS (Apple Silicon + Intel) and package a universal .dmg:
 #   dist/ZepLao-<version>-macos-universal.dmg
 #
-# Requirements: Xcode Command Line Tools, Rust with both Apple targets, CMake.
+# Requirements: Xcode Command Line Tools, Rust with both Apple targets, CMake, dmgbuild.
 #   rustup target add aarch64-apple-darwin x86_64-apple-darwin
 #   brew install cmake
 set -euo pipefail
@@ -12,6 +12,11 @@ cd "$ROOT"
 
 VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
 test -n "$VER"
+DMGBUILD_BIN="${DMGBUILD_BIN:-dmgbuild}"
+if ! command -v "$DMGBUILD_BIN" >/dev/null 2>&1; then
+  echo 'dmgbuild is required. Set DMGBUILD_BIN to its executable path.' >&2
+  exit 1
+fi
 echo "== ZepLao $VER (macOS) =="
 
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-11.0}"
@@ -52,8 +57,7 @@ for sz in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$WORK/AppIcon.icns"
 
-STAGE="$WORK/stage"
-APP="$STAGE/ZepLao.app"
+APP="$WORK/ZepLao.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$UNIVERSAL" "$APP/Contents/MacOS/ZepLao"
 chmod +x "$APP/Contents/MacOS/ZepLao"
@@ -74,18 +78,14 @@ xattr -cr "$APP" || true
 codesign --force --sign - "$APP/Contents/Helpers/DailyNotifier.app"
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
-ln -s /Applications "$STAGE/Applications"
+swift packaging/macos/dmg-background.swift "$WORK/background.png"
 
 mkdir -p dist
 DMG="dist/ZepLao-$VER-macos-universal.dmg"
-rm -f "$DMG"
-for attempt in 1 2 3 4 5; do
-  if hdiutil create -volname "ZepLao" -srcfolder "$STAGE" -ov -fs HFS+ -format UDZO "$DMG"; then
-    break
-  fi
-  echo "hdiutil lần $attempt lỗi, thử lại sau 3 giây..."
-  sleep 3
-done
-test -f "$DMG"
+"$DMGBUILD_BIN" -s packaging/macos/dmg-layout.py \
+  -D "app=$APP" -D "background=$WORK/background.png" -D "icon=$WORK/AppIcon.icns" \
+  'ZepLao' "$WORK/ZepLao.dmg"
+hdiutil verify -quiet "$WORK/ZepLao.dmg"
+mv -f "$WORK/ZepLao.dmg" "$DMG"
 ls -lh "$DMG"
 echo "XONG: $DMG"
