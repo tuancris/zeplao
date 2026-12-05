@@ -6208,7 +6208,7 @@ dependencies = [
 
 [[package]]
 name = "zeplao"
-version = "1.1.11"
+version = "1.1.12"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",
@@ -6231,6 +6231,9 @@ dependencies = [
  "libc",
  "lzma-rs",
  "md-5",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "opus",
  "pdf-extract",
  "qrcode",
@@ -6248,6 +6251,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "wasmtime",
+ "windows",
  "windows-sys 0.61.2",
  "zip",
  "zstd",

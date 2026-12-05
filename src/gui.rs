@@ -30,6 +30,8 @@ mod poll_card;
 mod reactions_dialog;
 mod stickers;
 mod theme;
+#[cfg(any(target_os = "macos", windows))]
+mod window_badge;
 mod voice_playback;
 pub use voice_playback::VoiceStatus;
 #[cfg(target_os = "linux")]
@@ -145,6 +147,7 @@ fn compute_resized_rect(
 #[cfg(target_os = "windows")]
 mod win32_frameless {
     use super::WinRect;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Mutex, OnceLock};
 
     const GWL_STYLE: i32 = -16;
@@ -180,6 +183,20 @@ mod win32_frameless {
     const SPI_GETWORKAREA: u32 = 0x0030;
 
     static ORIG_WNDPROCS: OnceLock<Mutex<Vec<(usize, usize)>>> = OnceLock::new();
+    static TASKBAR_CREATED: OnceLock<u32> = OnceLock::new();
+    static TASKBAR_BADGE_DIRTY: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn take_taskbar_badge_dirty() -> bool {
+        TASKBAR_BADGE_DIRTY.swap(false, Ordering::Relaxed)
+    }
+
+    pub(super) fn register_taskbar_message() {
+        TASKBAR_CREATED.get_or_init(|| unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::RegisterWindowMessageW(
+                windows_sys::core::w!("TaskbarButtonCreated"),
+            )
+        });
+    }
 
     #[repr(C)]
     struct StyleStruct {
@@ -337,6 +354,9 @@ mod win32_frameless {
         w_param: usize,
         l_param: isize,
     ) -> isize {
+        if TASKBAR_CREATED.get().is_some_and(|registered| *registered == msg && msg != 0) {
+            TASKBAR_BADGE_DIRTY.store(true, Ordering::Relaxed);
+        }
         if msg == WM_STYLECHANGING && l_param != 0 {
             // Win32 places `GWL_STYLE` (-16) / `GWL_EXSTYLE` (-20) in the low 32 bits of `w_param`.
             let style_kind = w_param as i32;
@@ -2194,6 +2214,10 @@ pub struct ZaloGuiApp {
     pub(crate) folder_modal_open: bool,
     last_typing_sent_at: Option<(String, std::time::Instant)>,
     last_synced_icon_unread: Option<usize>,
+    #[cfg(target_os = "macos")]
+    mac_idle_since: Option<std::time::Instant>,
+    #[cfg(target_os = "macos")]
+    mac_idle_trimmed: bool,
     /// System-tray icon with an unread dot; `None` when the tray thread could not start.
     #[cfg(target_os = "linux")]
     tray: Option<tray::TrayHandle>,
@@ -2365,6 +2389,7 @@ impl ZaloGuiApp {
                 now_ts,
             );
         }
+        let initial_unread = unread_counts_from_read_points(&threads);
         crate::chat::deduplicate_threads(&mut threads, None);
         if let Ok(mut watch) = VANISH_THREADS.lock() {
             watch.clear();
@@ -2471,7 +2496,9 @@ impl ZaloGuiApp {
             sticker_picker_open: false,
             sticker_tab: StickerTab::Popular,
             sticker_textures: HashMap::new(),
-            texture_lru: crate::media_resources::ResourceLru::new(32 * 1024 * 1024),
+            texture_lru: crate::media_resources::ResourceLru::new(
+                if cfg!(target_os = "macos") { 16 } else { 32 } * 1024 * 1024,
+            ),
             last_frame_textures: HashSet::new(),
             loading_stickers: HashSet::new(),
             failed_stickers: HashMap::new(),
@@ -2508,7 +2535,7 @@ impl ZaloGuiApp {
             dismissed_mention_suggest_for: String::new(),
             composer_focus_pending: false,
             pending_attachments: Vec::new(),
-            unread_counts: HashMap::new(),
+            unread_counts: initial_unread,
             reaction_unread_counts: HashMap::new(),
             notified_msg_ids: HashSet::new(),
             reaction_banner_mark: (String::new(), Default::default()),
@@ -2626,6 +2653,10 @@ impl ZaloGuiApp {
             folder_modal_open: false,
             last_typing_sent_at: None,
             last_synced_icon_unread: None,
+            #[cfg(target_os = "macos")]
+            mac_idle_since: None,
+            #[cfg(target_os = "macos")]
+            mac_idle_trimmed: false,
             #[cfg(target_os = "linux")]
             tray: tray::spawn(cc.egui_ctx.clone()),
             event_rx: rx,
@@ -3921,13 +3952,6 @@ impl ZaloGuiApp {
                 }
             });
         }
-        let total_unread: usize = self.unread_counts.values().sum();
-        let title = if total_unread > 0 {
-            format!("({total_unread}) ZepLao")
-        } else {
-            "ZepLao".to_string()
-        };
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
     }
 
     /// Drops any pending non-call texture uploads and unblocks their keys in `loading_stickers`.
@@ -4117,7 +4141,6 @@ impl ZaloGuiApp {
                         let is_focused = !parked && self.effective_window_focused(ctx);
                         let mask_notifications = self.should_mask_notifications();
                         let mut new_incoming_alert = false;
-                        let mut unread_changed = false;
                         let mut chat_banners: Vec<(String, String)> = Vec::new();
                         let mut watch_toasts: Vec<String> = Vec::new();
                         let mut script_msg_pending: Vec<(String, Vec<ChatMessage>)> = Vec::new();
@@ -4248,12 +4271,11 @@ impl ZaloGuiApp {
                                                     .collect();
                                             let inc_cnt = notify_items.len();
                                             if inc_cnt > 0 {
-                                                unread_changed = true;
                                                 *self
                                                     .unread_counts
                                                     .entry(existing.id.clone())
                                                     .or_insert(0) += inc_cnt;
-                                                if !is_thread_muted && !parked {
+                                                if self.settings.enable_notifications && !is_thread_muted && !parked {
                                                     new_incoming_alert = true;
                                                     if let Some((_, sender_raw, text_raw)) =
                                                         notify_items.last()
@@ -4415,11 +4437,10 @@ impl ZaloGuiApp {
                                     .collect();
                                 let inc_cnt = unseen_items.len();
                                 if inc_cnt > 0 && (nt.id != active_tid || !is_focused) {
-                                    unread_changed = true;
                                     *self.unread_counts.entry(nt.id.clone()).or_insert(0) +=
                                         inc_cnt;
                                 }
-                                if !parked
+                                if self.settings.enable_notifications && !parked
                                     && !is_thread_muted
                                     && inc_cnt > 0
                                     && (nt.id != active_tid || !is_focused)
@@ -4476,15 +4497,6 @@ impl ZaloGuiApp {
                                     egui::UserAttentionType::Informational,
                                 ));
                             }
-                        }
-                        if notify || (parked && unread_changed) {
-                            let total_unread: usize = self.unread_counts.values().sum();
-                            let title = if total_unread > 0 {
-                                format!("({total_unread}) ZepLao")
-                            } else {
-                                "ZepLao".to_string()
-                            };
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
                         }
                         crate::chat::deduplicate_threads(&mut self.threads, Some(&live_ids));
                         // Restore selected thread by exact `id` first so contacts sharing the
@@ -6536,6 +6548,7 @@ impl eframe::App for ZaloGuiApp {
         repaint_monitor_record(ctx);
         self.update_voice_playback();
         self.update_frame(ctx, frame);
+        self.sync_unread_badge(ctx);
         self.flush_persist_threads(false);
         if let Some(due) = self.persist_due.get() {
             ctx.request_repaint_after(due.saturating_duration_since(std::time::Instant::now()));
@@ -6548,7 +6561,8 @@ impl eframe::App for ZaloGuiApp {
         }
         repaint_monitor_frame_time(frame_t0.elapsed());
         self.update_voice_playback();
-        if !ctx.will_discard() && !self.is_parked_in_windows_tray() {
+        let minimized = cfg!(target_os = "macos") && ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        if !ctx.will_discard() && !self.is_parked_in_windows_tray() && !minimized {
             self.color_emoji.paint(ctx);
         }
     }
@@ -6676,7 +6690,10 @@ impl ZaloGuiApp {
 
         self.check_events(ctx);
         let parked = self.is_parked_in_windows_tray();
-        if !parked {
+        let minimized = cfg!(target_os = "macos") && ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        #[cfg(target_os = "macos")]
+        self.trim_mac_idle_memory(ctx, minimized);
+        if !parked && !minimized {
             self.drain_pending_texture_uploads(ctx);
         }
 
@@ -6701,8 +6718,14 @@ impl ZaloGuiApp {
             }
         }
 
+        if self.is_logged_in && !self.app_locked {
+            self.mark_active_thread_read_if_focused(ctx);
+        }
         #[cfg(windows)]
         if parked || self.allow_quit {
+            return;
+        }
+        if minimized {
             return;
         }
 
@@ -6903,7 +6926,6 @@ impl ZaloGuiApp {
             #[cfg(windows)]
             self.render_toast_overlay(ctx, &pal);
         } else {
-            self.mark_active_thread_read_if_focused(ctx);
             self.render_app_lock_setup_modal(ctx, &pal);
             self.render_chat_workspace(ctx, &pal);
         }
@@ -6936,6 +6958,74 @@ impl ZaloGuiApp {
 
 
 impl ZaloGuiApp {
+    #[cfg(target_os = "macos")]
+    fn trim_mac_idle_memory(&mut self, ctx: &egui::Context, minimized: bool) {
+        const IDLE_DELAY: Duration = Duration::from_secs(15);
+        if (ctx.input(|i| i.focused) && !minimized) || self.active_call.is_some() {
+            self.mac_idle_since = None;
+            self.mac_idle_trimmed = false;
+            return;
+        }
+        if self.mac_idle_trimmed {
+            if minimized {
+                self.clear_pending_texture_uploads();
+            }
+            return;
+        }
+        let elapsed = self.mac_idle_since.get_or_insert_with(std::time::Instant::now).elapsed();
+        if elapsed < IDLE_DELAY {
+            ctx.request_repaint_after(IDLE_DELAY - elapsed);
+            return;
+        }
+        self.mac_idle_trimmed = true;
+        let empty = HashSet::new();
+        let protected = if minimized { &empty } else { &self.last_frame_textures };
+        let budget = if minimized { 0 } else { 4 * 1024 * 1024 };
+        for key in self.texture_lru.trim_to(budget, protected) {
+            self.sticker_textures.remove(&key);
+        }
+        if minimized {
+            self.clear_pending_texture_uploads();
+            self.color_emoji.clear_textures();
+        }
+        // Ask the system allocator to release free pages without changing live chat state.
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // A null zone tells libmalloc to reclaim available pages across all zones.
+        unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0); }
+    }
+
+    fn sync_unread_badge(&mut self, ctx: &egui::Context) {
+        #[cfg(windows)]
+        if win32_frameless::take_taskbar_badge_dirty() {
+            self.last_synced_icon_unread = None;
+        }
+        let unread: usize = self.unread_counts.values().chain(self.background_unread.values()).sum();
+        if self.last_synced_icon_unread == Some(unread) {
+            return;
+        }
+        self.last_synced_icon_unread = Some(unread);
+        let title = if unread > 0 { format!("({unread}) ZepLao") } else { "ZepLao".into() };
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+
+        #[cfg(target_os = "macos")]
+        window_badge::set_dock(unread);
+        #[cfg(windows)]
+        if let Some(tray) = self.windows_tray.as_ref() {
+            tray.set_unread(unread);
+        } else {
+            let hwnd = self.resolve_windows_hwnd();
+            if hwnd != 0 {
+                let _ = window_badge::set_taskbar(hwnd, unread);
+            }
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        if let Some(icon) = theme::load_app_icon_with_badge(unread) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
+        }
+    }
+
     #[cfg(not(target_os = "macos"))]
     fn resize_cursor_for(dir: egui::ResizeDirection) -> CursorIcon {
         match dir {
@@ -6965,6 +7055,7 @@ impl ZaloGuiApp {
     fn ensure_windows_frameless_subclass(&mut self, ctx: &egui::Context) {
         #[cfg(target_os = "windows")]
         {
+            win32_frameless::register_taskbar_message();
             let hwnd = self.resolve_windows_hwnd();
             if hwnd != 0 {
                 let (newly_subclassed, style_changed) =
@@ -7235,14 +7326,6 @@ impl ZaloGuiApp {
         let resizing_now = self.win_resize_drag.is_some();
         #[cfg(not(target_os = "windows"))]
         let resizing_now = false;
-        let total_unread: usize = self.unread_counts.values().sum();
-        if self.last_synced_icon_unread != Some(total_unread) {
-            self.last_synced_icon_unread = Some(total_unread);
-            if let Some(icon) = crate::gui::theme::load_app_icon_with_badge(total_unread) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
-            }
-        }
-
         egui::TopBottomPanel::top("custom_title_bar")
             .exact_height(32.0)
             .frame(
@@ -7960,12 +8043,16 @@ impl ZaloGuiApp {
         activity: crate::background_accounts::BackgroundActivity,
     ) {
         // The listener of an account that just became active may still flush one event.
-        if activity.uin == self.user_uin {
+        if activity.uin == self.user_uin || activity.incoming == 0 {
+            return;
+        }
+        *self.background_unread.entry(activity.uin.clone()).or_insert(0) += activity.incoming;
+        if !self.settings.enable_notifications || activity.banners.is_empty() {
             return;
         }
         // Mute state is evaluated by the listener from that account's own thread list;
         // `settings.muted_threads` describes the active account and must not apply here.
-        let unread = activity.incoming.max(1);
+        let unread = activity.incoming;
         let banners: Vec<(String, String)> = activity
             .banners
             .iter()
@@ -7976,36 +8063,22 @@ impl ZaloGuiApp {
                 (title, body)
             })
             .collect();
-        if banners.is_empty() {
+        if self.settings.play_notification_sound {
+            crate::media::play_notification_chime();
+        }
+        #[cfg(target_os = "windows")]
+        if self.is_parked_in_windows_tray() {
+            self.notify_windows_tray();
             return;
         }
-        *self
-            .background_unread
-            .entry(activity.uin.clone())
-            .or_insert(0) += unread;
-        if self.settings.enable_notifications {
-            if self.settings.play_notification_sound {
-                crate::media::play_notification_chime();
-            }
-            #[cfg(target_os = "windows")]
-            if self.is_parked_in_windows_tray() {
-                self.notify_windows_tray();
-                return;
-            }
-            #[cfg(target_os = "windows")]
-            if let Some((title, body)) = banners.last().cloned() {
-                self.incoming_popup = Some(IncomingPopupState::new(
-                    String::new(),
-                    title,
-                    body,
-                    None,
-                    false,
-                    activity.incoming,
-                ));
-            }
-            #[cfg(not(target_os = "windows"))]
-            crate::os_notify::notify_chat_batch(&banners);
+        #[cfg(target_os = "windows")]
+        if let Some((title, body)) = banners.last().cloned() {
+            self.incoming_popup = Some(IncomingPopupState::new(
+                String::new(), title, body, None, false, activity.incoming,
+            ));
         }
+        #[cfg(not(target_os = "windows"))]
+        crate::os_notify::notify_chat_batch(&banners);
     }
 
     /// Refresh the cached saved-credentials flag without running disk checks per frame.
@@ -8392,11 +8465,13 @@ fn unread_counts_from_read_points(threads: &[Thread]) -> HashMap<String, usize> 
             .messages
             .iter()
             .filter(|m| {
-                !m.is_outgoing
+                !m.is_outgoing && m.unread_policy.counts_unread()
+                    && m.kind != crate::message_model::MessageKind::System
                     && crate::unread::compare_ids(&m.id, seen)
                         == Some(std::cmp::Ordering::Greater)
             })
-            .count();
+            .count()
+            .max(thread.unread.count());
         if unread > 0 {
             counts.insert(thread.id.clone(), unread);
         }
@@ -8446,6 +8521,7 @@ impl ZaloGuiApp {
     fn restore_windows_tray(&mut self, ctx: &egui::Context) {
         if let Some(tray) = self.windows_tray.take() {
             tray.restore_window();
+            self.last_synced_icon_unread = None;
             if self.app_locked {
                 self.app_lock_ui.focus_requested = true;
             }
@@ -8470,6 +8546,7 @@ impl ZaloGuiApp {
                 self.restore_windows_tray(ctx);
                 self.show_toast("Không thể khôi phục biểu tượng khay hệ thống.");
             }
+            Some(Action::ExplorerRestarted) => self.last_synced_icon_unread = None,
             _ => {}
         }
         if crate::single_instance::take_show_request()
@@ -8512,6 +8589,7 @@ impl ZaloGuiApp {
                     match windows_tray::Tray::new(ctx, hwnd) {
                         Ok(tray) => {
                             self.windows_tray = Some(tray);
+                            self.last_synced_icon_unread = None;
                             self.incoming_popup = None;
                             self.try_trigger_lock(ctx);
                         }

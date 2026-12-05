@@ -1225,19 +1225,23 @@ pub fn load_app_icon() -> Option<egui::IconData> {
 
 /// Render a dynamic 64x64 RGBA window/taskbar icon with a crisp anti-aliased red unread badge
 /// (`1`..`99+`) using a 3x5 bitmap pixel font renderer.
+#[cfg(not(target_os = "macos"))]
 pub fn load_app_icon_with_badge(unread_count: usize) -> Option<egui::IconData> {
     if unread_count == 0 {
         return load_app_icon();
     }
-    let base = image::load_from_memory(APP_ICON_PNG).ok()?;
+    render_unread_icon(unread_count, true)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(super) fn render_unread_icon(unread_count: usize, with_app_icon: bool) -> Option<egui::IconData> {
     let size: u32 = 64;
-    let mut rgba = image::imageops::resize(
-        &base.to_rgba8(),
-        size,
-        size,
-        image::imageops::FilterType::Lanczos3,
-    )
-    .into_raw();
+    let mut rgba = if with_app_icon {
+        let base = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
+        image::imageops::resize(&base, size, size, image::imageops::FilterType::Lanczos3).into_raw()
+    } else {
+        vec![0; (size * size * 4) as usize]
+    };
 
     let label = if unread_count > 99 {
         "99+".to_string()
@@ -1281,8 +1285,11 @@ pub fn load_app_icon_with_badge(unread_count: usize) -> Option<egui::IconData> {
         0.0
     };
     let border_w: f32 = 1.2 * scale;
-    let cx: f32 = (size as f32) - badge_radius - half_span - border_w.ceil();
-    let cy: f32 = badge_radius + border_w.floor();
+    let (cx, cy) = if with_app_icon {
+        (size as f32 - badge_radius - half_span - border_w.ceil(), badge_radius + border_w.floor())
+    } else {
+        (size as f32 / 2.0, size as f32 / 2.0)
+    };
 
     let min_y = ((cy - badge_radius - border_w - 1.0).floor() as i32).max(0);
     let max_y = ((cy + badge_radius + border_w + 2.0).ceil() as i32).min(size as i32);

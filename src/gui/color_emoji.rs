@@ -201,6 +201,11 @@ pub(super) struct ColorEmoji {
 }
 
 impl ColorEmoji {
+    #[cfg(target_os = "macos")]
+    pub(super) fn clear_textures(&mut self) {
+        self.textures.retain(|_, texture| texture.is_none());
+    }
+
     /// Replace monochrome emoji glyphs painted so far this frame with colour images.
     /// Call once, after all UI for the frame has been added.
     pub(super) fn paint(&mut self, ctx: &egui::Context) {

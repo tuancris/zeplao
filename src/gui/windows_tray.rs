@@ -247,6 +247,20 @@ impl Tray {
         }
     }
 
+    pub(super) fn set_unread(&self, unread: usize) {
+        let badge = (unread != 0).then(|| super::window_badge::Icon::from_badge(unread, true, 32)).flatten();
+        let mut data = icon_data(self.hwnd);
+        data.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+        data.hIcon = badge.as_ref().map_or(self.icon, |icon| icon.raw());
+        data.szTip = if unread == 0 {
+            wide_text("ZepLao")
+        } else {
+            wide_text(&format!("ZepLao · {unread} tin nhắn chưa đọc"))
+        };
+        // Shell copies the icon before returning, even when balloon alerts are disabled.
+        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    }
+
     /// Take the action queued by the shell callback.
     pub(super) fn take_action(&self) -> Option<Action> {
         self.callbacks.action.take()

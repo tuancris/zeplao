@@ -40,7 +40,7 @@ pub struct BackgroundActivity {
     pub account_name: String,
     /// One entry per conversation, newest message of that conversation.
     pub banners: Vec<BackgroundBanner>,
-    /// Total number of new incoming messages across `banners`.
+    /// Total new unread messages, including conversations with muted banners.
     pub incoming: usize,
 }
 
@@ -272,12 +272,11 @@ fn collect_activity(
     let mut banners = Vec::new();
     let mut incoming = 0usize;
     for thread in touched {
-        if thread.presentation.muted || thread.unread.is_muted() {
-            continue;
-        }
         let mut latest = None;
         for message in &thread.messages {
-            if message.is_outgoing || !is_fresh(message.ts, started_ms) {
+            if message.is_outgoing || !message.unread_policy.counts_unread()
+                || message.kind == crate::message_model::MessageKind::System
+                || !is_fresh(message.ts, started_ms) {
                 continue;
             }
             let key = if message.id.is_empty() {
@@ -291,6 +290,9 @@ fn collect_activity(
             }
         }
         let Some(latest) = latest else { continue };
+        if thread.presentation.muted || thread.unread.is_muted() {
+            continue;
+        }
         let title = if thread.is_group && !latest.sender.is_empty() {
             format!("{} · {}", latest.sender, thread.name)
         } else {
@@ -307,7 +309,7 @@ fn collect_activity(
             },
         });
     }
-    if banners.is_empty() {
+    if incoming == 0 {
         return None;
     }
     Some(BackgroundActivity {

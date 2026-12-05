@@ -3,6 +3,17 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.12] - 2026-12-05
+
+### Fixed
+
+- Keep chat bubbles inset and fit the send button beside the composer at narrow and full-screen sizes.
+- Show the unread count on the macOS Dock and Windows taskbar or tray independently of notification alerts.
+
+### Changed
+
+- Reduce the macOS image texture budget and release unused memory when the window is idle, while keeping message delivery running.
+
 ## [1.1.11] - 2026-12-05
 
 ### Fixed

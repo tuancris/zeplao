@@ -2412,15 +2412,7 @@ impl ZaloGuiApp {
                             self.switch_thread_with_draft(resolved_idx);
                         }
                         self.reaction_unread_counts.remove(&tid);
-                        if self.unread_counts.remove(&tid).is_some() {
-                            let total_unread: usize = self.unread_counts.values().sum();
-                            let title = if total_unread > 0 {
-                                format!("({total_unread}) ZepLao")
-                            } else {
-                                "ZepLao".to_string()
-                            };
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
-                        }
+                        self.unread_counts.remove(&tid);
                         // Lưu read-point để mở app lại không đếm lại (#119, #146).
                         if let Some(t) = self.threads.get_mut(resolved_idx) {
                             for m in &t.messages {
@@ -2542,13 +2534,6 @@ impl ZaloGuiApp {
                                 self.unread_counts.remove(&tid);
                                 self.reaction_unread_counts.remove(&tid);
                             }
-                            let total_unread: usize = self.unread_counts.values().sum();
-                            let title = if total_unread > 0 {
-                                format!("({total_unread}) ZepLao")
-                            } else {
-                                "ZepLao".to_string()
-                            };
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::MarkThreadUnread {
                                     thread_id: tid,
@@ -5556,7 +5541,7 @@ impl ZaloGuiApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(pal.bg_chat_canvas))
             .show(ctx, |ui| {
-                let central_rect = ui.max_rect();
+                let central_rect = ui.max_rect().intersect(ui.clip_rect());
                 ui.set_clip_rect(central_rect);
                 ui.set_max_width(central_rect.width());
                 let header_narrow = central_rect.width() < 460.0;
@@ -6965,9 +6950,12 @@ impl ZaloGuiApp {
                         .clamp(1, 5);
                     let composer_extra_h = if posting_restricted { 0.0 } else { (composer_lines.saturating_sub(1) as f32) * 20.0 };
                     let base_composer_h = if posting_restricted { 64.0 } else { 108.0 };
+                    let composer_height_id = ui.make_persistent_id(("chat_composer_height", &thread_id));
+                    let fallback_height = base_composer_h + composer_extra_h + picker_reserve;
+                    let measured_height = ctx.data(|data| data.get_temp::<f32>(composer_height_id));
                     let msg_area_height = compute_chat_stream_height(
                         ui.available_height(),
-                        base_composer_h + composer_extra_h + picker_reserve,
+                        measured_height.unwrap_or(fallback_height),
                     );
                     let scroll_id = ui.make_persistent_id(Id::new(("chat_scroll", &thread_id)));
                     let rendered_offset_y = egui::scroll_area::State::load(ctx, scroll_id)
@@ -6978,6 +6966,7 @@ impl ZaloGuiApp {
                     let force_snap = self.force_scroll_to_bottom && jump_index.is_none();
                     let chat_scroll_out = egui::ScrollArea::vertical()
                         .id_salt(("chat_scroll", &thread_id))
+                        .horizontal_scroll_offset(0.0)
                         .max_height(msg_area_height)
                         .auto_shrink([false, false])
                         .scroll_bar_visibility(
@@ -6986,6 +6975,8 @@ impl ZaloGuiApp {
                         .animated(!force_snap)
                         .stick_to_bottom(jump_index.is_none())
                         .show(ui, |ui| {
+                            let content_width = ui.clip_rect().right().min(ui.max_rect().right()) - ui.max_rect().left();
+                            ui.set_max_width(content_width.max(0.0));
                             egui::Frame::none()
                                 .inner_margin(Margin::symmetric(18.0, 12.0))
                                 .show(ui, |ui| {
@@ -7352,6 +7343,7 @@ impl ZaloGuiApp {
                                 });
                         });
 
+                    let composer_top = ui.cursor().top();
                     let max_scroll_offset = (chat_scroll_out.content_size.y
                         - chat_scroll_out.inner_rect.height())
                     .max(0.0);
@@ -7371,7 +7363,7 @@ impl ZaloGuiApp {
                             ctx,
                             chat_scroll_out.id,
                             target_y,
-                            chat_scroll_out.state.offset.x,
+                            0.0,
                         );
                     }
                     let effective_offset_y = resync_y.unwrap_or(chat_scroll_out.state.offset.y);
@@ -7418,7 +7410,7 @@ impl ZaloGuiApp {
                                             self.force_scroll_to_bottom = true;
                                             let mut next_state = egui::scroll_area::State::default();
                                             next_state.offset = Vec2::new(
-                                                chat_scroll_out.state.offset.x,
+                                                0.0,
                                                 max_scroll_offset,
                                             );
                                             next_state.store(ctx, chat_scroll_out.id);
@@ -8390,15 +8382,12 @@ impl ZaloGuiApp {
                     }
 
                     // 4. Bottom Message Composer Bar — Zalo PC 2-row style (Toolbar strip + Full-width Input & Send)
-                    let comp_outer_w = ui.available_width();
                     let composer_frame = egui::Frame::none()
                         .fill(pal.bg_sidebar)
                         .inner_margin(Margin::symmetric(14.0, 10.0))
                         .stroke(Stroke::new(1.0_f32, pal.border))
                         .show(ui, |ui| {
-                            let comp_inner_w = (comp_outer_w - 28.0).max(140.0);
-                            ui.set_width(comp_inner_w);
-                            ui.set_max_width(comp_inner_w);
+                            ui.set_width(ui.available_width());
 
                             let screen = ui.ctx().screen_rect();
                             let drop_split_y = (screen.bottom() - 135.0).max(screen.top() + 120.0);
@@ -8912,9 +8901,7 @@ impl ZaloGuiApp {
                                 ))
                                 .inner_margin(Margin::symmetric(12.0, 5.0))
                                 .show(ui, |ui| {
-                                    let row_inner_w = (comp_inner_w - 24.0).max(110.0);
-                                    ui.set_width(row_inner_w);
-                                    ui.set_max_width(row_inner_w);
+                                    let row_inner_w = ui.available_width();
 
                                     let mut send_clicked = false;
                                     let mut send_selected_sticker: Option<
@@ -8925,9 +8912,8 @@ impl ZaloGuiApp {
                                         .horizontal(|ui| {
                                             ui.spacing_mut().item_spacing.x = 8.0;
 
-                                            let send_btn_w =
-                                                if central_rect.width() < 420.0 { 46.0 } else { 68.0 };
-                                            let input_w = (row_inner_w - send_btn_w - 16.0).max(60.0);
+                                            let send_btn_w = if central_rect.width() < 420.0 { 42.0 } else { 68.0 };
+                                            let input_w = (row_inner_w - send_btn_w - 8.0).max(1.0);
                                             let chars_per_row = (input_w / 7.5).max(12.0) as usize;
                                             let vis_lines = self
                                                 .input_message
@@ -8947,7 +8933,11 @@ impl ZaloGuiApp {
                                                 truncate_chars(&thread_name, 26)
                                             );
                                             let hide_vi_preedit_sel = self.ime_active && !self.ime_is_cjk;
-                                            let resp = ui.scope(|ui| {
+                                            let (row_rect, _) = ui.allocate_exact_size(Vec2::new(row_inner_w, box_h), Sense::hover());
+                                            let input_rect = Rect::from_min_size(row_rect.min, Vec2::new(input_w, box_h));
+                                            let mut editor = ui.new_child(egui::UiBuilder::new().max_rect(input_rect).layout(Layout::top_down(Align::Min)));
+                                            editor.set_clip_rect(editor.clip_rect().intersect(input_rect));
+                                            let resp = editor.scope(|ui| {
                                                 if hide_vi_preedit_sel {
                                                     ui.visuals_mut().selection.bg_fill = Color32::TRANSPARENT;
                                                     ui.visuals_mut().selection.stroke = Stroke::NONE;
@@ -9031,20 +9021,18 @@ impl ZaloGuiApp {
                                                 }
                                             }
 
-                                            // Right-locked Send Button (never overflows `row_inner_w`)
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
+                                            // Anchor the send button independently of text wrapping and IME layout.
+                                            {
                                                     let can_send = !self
                                                         .input_message
                                                         .trim()
                                                         .is_empty()
                                                         || !self.pending_attachments.is_empty();
-                                                    let (send_rect, send_resp) = ui
-                                                        .allocate_exact_size(
-                                                            Vec2::new(send_btn_w, 32.0),
-                                                            Sense::click(),
-                                                        );
+                                                    let send_rect = Rect::from_center_size(
+                                                        Pos2::new(row_rect.right() - send_btn_w / 2.0, row_rect.center().y),
+                                                        Vec2::new(send_btn_w, 32.0),
+                                                    );
+                                                    let send_resp = ui.interact(send_rect, composer_id.with("send"), Sense::click());
                                                     if send_resp.secondary_clicked() {
                                                         self.schedule_modal_open = true;
                                                     }
@@ -9060,7 +9048,7 @@ impl ZaloGuiApp {
                                                         Rounding::same(16.0),
                                                         send_bg,
                                                     );
-                                                    if !is_narrow_w {
+                                                    if send_btn_w >= 68.0 {
                                                         ui.painter().text(
                                                             Pos2::new(
                                                                 send_rect.left() + 14.0,
@@ -9095,8 +9083,7 @@ impl ZaloGuiApp {
                                                             CursorIcon::Default
                                                         })
                                                         .clicked();
-                                                },
-                                            );
+                                            }
                                             resp
                                         })
                                         .inner;
@@ -9356,6 +9343,11 @@ impl ZaloGuiApp {
                         });
 
                     // 4a. Floating Mention Suggestion Popover (`egui::Area`, rendered AFTER composer bar)
+                    let composer_height = composer_frame.response.rect.bottom() - composer_top + ui.spacing().item_spacing.y;
+                    if (composer_height - measured_height.unwrap_or(fallback_height)).abs() > 1.0 {
+                        ctx.data_mut(|data| data.insert_temp(composer_height_id, composer_height));
+                        ctx.request_discard("Reflow chat after measuring the composer");
+                    }
                     let mut click_chosen_mention = None;
                     if !mention_candidates.is_empty() {
                         if let Some(chosen) = self.render_mention_suggestion_popover(

@@ -375,12 +375,20 @@ impl ResourceLru {
         self.used = self.used.saturating_add(bytes);
         self.sizes.insert(key.clone(), bytes);
         self.order.push_back(key.clone());
+        self.evict_to(self.budget, protected, protect_self.then_some(key.as_str()))
+    }
+
+    pub fn trim_to(&mut self, budget: u64, protected: &std::collections::HashSet<String>) -> Vec<String> {
+        self.evict_to(budget, protected, None)
+    }
+
+    fn evict_to(&mut self, budget: u64, protected: &std::collections::HashSet<String>, keep: Option<&str>) -> Vec<String> {
         let mut evicted = Vec::new();
-        while self.used > self.budget {
+        while self.used > budget {
             let victim_idx = self
                 .order
                 .iter()
-                .position(|k| (!protect_self || k != &key) && !protected.contains(k));
+                .position(|k| Some(k.as_str()) != keep && !protected.contains(k));
             let Some(idx) = victim_idx else {
                 break;
             };
