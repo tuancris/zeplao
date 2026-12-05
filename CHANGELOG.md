@@ -3,6 +3,13 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.11] - 2026-12-05
+
+### Fixed
+
+- Use the native macOS window controls and system resizing for the main window.
+- Keep the login QR at a stable size as the macOS window opens, resizes, or enters full screen.
+
 ## [1.1.10] - 2026-12-05
 
 ### Fixed

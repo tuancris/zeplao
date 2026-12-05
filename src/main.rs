@@ -408,10 +408,17 @@ fn main() -> Result<()> {
         }
         let mut viewport = eframe::egui::ViewportBuilder::default()
             .with_app_id("ZepLao")
-            .with_decorations(false)
+            .with_decorations(cfg!(target_os = "macos"))
             .with_inner_size([1020.0, 700.0])
             .with_min_inner_size([480.0, 360.0])
             .with_title("ZepLao");
+        #[cfg(target_os = "macos")]
+        {
+            viewport = viewport
+                .with_fullsize_content_view(true)
+                .with_titlebar_shown(false)
+                .with_title_shown(false);
+        }
         if let Some(icon) = gui::load_app_icon() {
             viewport = viewport.with_icon(std::sync::Arc::new(icon));
         }
