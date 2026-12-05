@@ -2178,13 +2178,16 @@ pub(super) fn render_message_body(
     if is_zalo_photo {
         if let Some(thumb_url) = photo_effective_url(msg, failed_stickers) {
             let key = crate::gui::thumb_cache_key(thumb_url);
-            crate::gui::queue_sticker_fetch(
-                sticker_textures,
-                loading_stickers,
-                failed_stickers,
-                key.clone(),
-                thumb_url.to_string(),
-            );
+            let near_view = chat_photo_near_viewport(ui);
+            if near_view {
+                crate::gui::queue_sticker_fetch(
+                    sticker_textures,
+                    loading_stickers,
+                    failed_stickers,
+                    key.clone(),
+                    thumb_url.to_string(),
+                );
+            }
             let open_target = photo_open_target(msg, thumb_url);
             let title_label = msg
                 .link_title
@@ -2206,7 +2209,9 @@ pub(super) fn render_message_body(
                 .to_string();
 
             if let Some(tex) = sticker_textures.get(&key) {
-                crate::gui::mark_texture_used(&key);
+                if near_view {
+                    crate::gui::mark_texture_used(&key);
+                }
                 let [tw, th] = tex.size();
                 if tw <= 2 || th <= 2 {
                     // Expired or empty tombstone image on Zalo CDN (e.g. 1x1 jpeg)
@@ -4542,6 +4547,18 @@ pub fn photo_display_size(src: Vec2, max_text_width: f32) -> Vec2 {
     )
 }
 
+/// Prefetch about one photo above and below the visible area while leaving distant
+/// thumbnails out of the macOS decode and texture queues.
+fn chat_photo_near_viewport(ui: &egui::Ui) -> bool {
+    if cfg!(target_os = "macos") {
+        let clip = ui.clip_rect();
+        let y = ui.next_widget_position().y;
+        y >= clip.top() - 400.0 && y <= clip.bottom() + 400.0
+    } else {
+        true
+    }
+}
+
 /// Source size to lay out a single photo or video with. The sender's declared size wins, so the
 /// loading placeholder and the loaded thumbnail take the same space. Once the thumbnail (`texture` pixels)
 /// is loaded, the declared size is kept only if its aspect ratio matches the thumbnail's, so a
@@ -4649,13 +4666,16 @@ fn render_photo_album_grid(
                     continue;
                 };
                 let key = crate::gui::thumb_cache_key(thumb_url);
-                crate::gui::queue_sticker_fetch(
-                    sticker_textures,
-                    loading_stickers,
-                    failed_stickers,
-                    key.clone(),
-                    thumb_url.to_string(),
-                );
+                let near_view = chat_photo_near_viewport(ui);
+                if near_view {
+                    crate::gui::queue_sticker_fetch(
+                        sticker_textures,
+                        loading_stickers,
+                        failed_stickers,
+                        key.clone(),
+                        thumb_url.to_string(),
+                    );
+                }
                 let open_target = m
                     .link_url
                     .as_deref()
@@ -4667,7 +4687,9 @@ fn render_photo_album_grid(
                     && crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key);
                 let resp = match sticker_textures.get(&key) {
                     Some(tex) => {
-                        crate::gui::mark_texture_used(&key);
+                        if near_view {
+                            crate::gui::mark_texture_used(&key);
+                        }
                         let [tw, th] = tex.size();
                         ui.add(
                             egui::Image::new(tex)
@@ -5071,7 +5093,6 @@ pub(super) fn render_chat_bubble(
         let thumb_u = photo_effective_url(msg, failed_stickers).unwrap_or("");
         let tkey = crate::gui::thumb_cache_key(thumb_u);
         let photo_w = if let Some(tex) = sticker_textures.get(&tkey) {
-            crate::gui::mark_texture_used(&tkey);
             let [tw, th] = tex.size();
             if tw <= 2 || th <= 2 {
                 max_text_width.min(260.0).max(110.0_f32.min(max_text_width))

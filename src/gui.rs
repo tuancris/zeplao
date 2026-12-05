@@ -2217,7 +2217,7 @@ pub struct ZaloGuiApp {
     #[cfg(target_os = "macos")]
     mac_idle_since: Option<std::time::Instant>,
     #[cfg(target_os = "macos")]
-    mac_idle_trimmed: bool,
+    mac_idle_trimmed: Option<bool>,
     /// System-tray icon with an unread dot; `None` when the tray thread could not start.
     #[cfg(target_os = "linux")]
     tray: Option<tray::TrayHandle>,
@@ -2656,7 +2656,7 @@ impl ZaloGuiApp {
             #[cfg(target_os = "macos")]
             mac_idle_since: None,
             #[cfg(target_os = "macos")]
-            mac_idle_trimmed: false,
+            mac_idle_trimmed: None,
             #[cfg(target_os = "linux")]
             tray: tray::spawn(cc.egui_ctx.clone()),
             event_rx: rx,
@@ -6561,8 +6561,7 @@ impl eframe::App for ZaloGuiApp {
         }
         repaint_monitor_frame_time(frame_t0.elapsed());
         self.update_voice_playback();
-        let minimized = cfg!(target_os = "macos") && ctx.input(|i| i.viewport().minimized.unwrap_or(false));
-        if !ctx.will_discard() && !self.is_parked_in_windows_tray() && !minimized {
+        if !ctx.will_discard() && !self.is_parked_in_windows_tray() && !mac_window_occluded(ctx) {
             self.color_emoji.paint(ctx);
         }
     }
@@ -6592,6 +6591,20 @@ impl eframe::App for ZaloGuiApp {
         #[cfg(not(windows))]
         self.settings.save();
         std::process::exit(0);
+    }
+}
+
+fn mac_window_occluded(ctx: &egui::Context) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let occlusion_id = Id::new(("zeplao_window_occluded", ctx.viewport_id()));
+        ctx.input(|i| i.viewport().minimized.unwrap_or(false))
+            || ctx.data(|data| data.get_temp(occlusion_id).unwrap_or(false))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = ctx;
+        false
     }
 }
 
@@ -6690,10 +6703,10 @@ impl ZaloGuiApp {
 
         self.check_events(ctx);
         let parked = self.is_parked_in_windows_tray();
-        let minimized = cfg!(target_os = "macos") && ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        let occluded = mac_window_occluded(ctx) && self.active_call.is_none();
         #[cfg(target_os = "macos")]
-        self.trim_mac_idle_memory(ctx, minimized);
-        if !parked && !minimized {
+        self.trim_mac_idle_memory(ctx, occluded);
+        if !parked && !occluded {
             self.drain_pending_texture_uploads(ctx);
         }
 
@@ -6725,7 +6738,7 @@ impl ZaloGuiApp {
         if parked || self.allow_quit {
             return;
         }
-        if minimized {
+        if occluded {
             return;
         }
 
@@ -6959,15 +6972,15 @@ impl ZaloGuiApp {
 
 impl ZaloGuiApp {
     #[cfg(target_os = "macos")]
-    fn trim_mac_idle_memory(&mut self, ctx: &egui::Context, minimized: bool) {
+    fn trim_mac_idle_memory(&mut self, ctx: &egui::Context, occluded: bool) {
         const IDLE_DELAY: Duration = Duration::from_secs(15);
-        if (ctx.input(|i| i.focused) && !minimized) || self.active_call.is_some() {
+        if (ctx.input(|i| i.focused) && !occluded) || self.active_call.is_some() {
             self.mac_idle_since = None;
-            self.mac_idle_trimmed = false;
+            self.mac_idle_trimmed = None;
             return;
         }
-        if self.mac_idle_trimmed {
-            if minimized {
+        if self.mac_idle_trimmed.is_some_and(|fully_trimmed| fully_trimmed || !occluded) {
+            if occluded {
                 self.clear_pending_texture_uploads();
             }
             return;
@@ -6977,14 +6990,14 @@ impl ZaloGuiApp {
             ctx.request_repaint_after(IDLE_DELAY - elapsed);
             return;
         }
-        self.mac_idle_trimmed = true;
+        self.mac_idle_trimmed = Some(occluded);
         let empty = HashSet::new();
-        let protected = if minimized { &empty } else { &self.last_frame_textures };
-        let budget = if minimized { 0 } else { 4 * 1024 * 1024 };
+        let protected = if occluded { &empty } else { &self.last_frame_textures };
+        let budget = if occluded { 0 } else { 4 * 1024 * 1024 };
         for key in self.texture_lru.trim_to(budget, protected) {
             self.sticker_textures.remove(&key);
         }
-        if minimized {
+        if occluded {
             self.clear_pending_texture_uploads();
             self.color_emoji.clear_textures();
         }

@@ -3,6 +3,13 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.13] - 2026-12-05
+
+### Changed
+
+- Decode chat images near the visible scroll area on macOS to reduce image and GPU memory.
+- Pause chat painting and release cached textures when macOS fully covers or hides the window. Message processing continues in the background.
+
 ## [1.1.12] - 2026-12-05
 
 ### Fixed

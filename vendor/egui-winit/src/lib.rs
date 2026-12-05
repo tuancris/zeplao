@@ -269,6 +269,12 @@ impl State {
         }
 
         use winit::event::WindowEvent;
+        #[cfg(target_os = "macos")]
+        if let WindowEvent::Occluded(occluded) = event {
+            self.egui_ctx.data_mut(|data| {
+                data.insert_temp(egui::Id::new(("zeplao_window_occluded", self.viewport_id)), *occluded);
+            });
+        }
         match event {
             WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
                 let native_pixels_per_point = *scale_factor as f32;
