@@ -1533,6 +1533,39 @@ impl MessageStore {
         Ok(rows > 0)
     }
 
+    /// Fill an imported photo's missing source without replacing live metadata or recall state.
+    pub(crate) fn fill_backup_photo_source(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        url: &str,
+    ) -> Result<bool> {
+        let rows = self.conn.execute(
+            "UPDATE messages
+             SET msg_type = 'chat.photo',
+                 raw_json = json_set(
+                     COALESCE(NULLIF(raw_json, ''), '{}'),
+                     '$.link_url', ?3, '$.link_src', 'Hình ảnh Zalo'
+                 )
+             WHERE thread_id = ?1 AND msg_id = ?2
+               AND (msg_type = 'chat.photo'
+                 OR (msg_type IN ('webchat', 'chat.text') AND text = '[Hình ảnh]'))
+               AND text NOT LIKE '[Đã thu hồi]%'
+               AND text NOT IN ('[Tin nhắn đã thu hồi]', '[Tin nhắn đã biến mất]')
+               AND CASE
+                   WHEN raw_json IS NULL OR raw_json = '' THEN 1
+                   WHEN json_valid(raw_json) = 0 THEN 0
+                   ELSE json_type(raw_json) = 'object'
+                     AND COALESCE(json_extract(raw_json, '$.vanished'), 0) = 0
+                     AND COALESCE(json_extract(raw_json, '$.link_url'), '') = ''
+                     AND COALESCE(json_extract(raw_json, '$.link_thumb'), '') = ''
+                     AND COALESCE(json_extract(raw_json, '$.photo_original_url'), '') = ''
+               END",
+            params![thread_id, msg_id, url],
+        )?;
+        Ok(rows > 0)
+    }
+
     /// Delete a message from local SQLite store when user selects "Xóa chỉ ở phía tôi".
     pub fn delete_message(&mut self, thread_id: &str, msg_id: &str, ts: i64) -> Result<()> {
         if !msg_id.is_empty() {

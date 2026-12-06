@@ -1487,6 +1487,57 @@ fn parse_backup_container_toc(d: &[u8]) -> Result<(Vec<(String, usize)>, usize)>
     })
 }
 
+fn backup_photo_url(content: &str, attachment: Option<&[u8]>) -> Option<String> {
+    fn is_photo_url(candidate: &str) -> bool {
+        let Ok(parsed) = reqwest::Url::parse(candidate) else {
+            return false;
+        };
+        parsed.scheme() == "https"
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.port().is_none()
+            && parsed.host_str().is_some_and(|host| {
+                host.ends_with(".zdn.vn") || host.ends_with(".zadn.vn")
+            })
+            && crate::chat::is_zalo_photo_cdn_url(candidate)
+    }
+
+    if let Some(att) = attachment.and_then(|bytes| {
+        parse_proto_metadata(bytes)
+            .and_then(|(mut attachments, _)| (attachments.len() == 1).then(|| attachments.remove(0)))
+            .or_else(|| parse_proto_attach(bytes))
+    }) {
+        if let Some(url) = [att.href, att.thumb].into_iter().flatten().find(|url| is_photo_url(url)) {
+            return Some(url);
+        }
+    }
+
+    // Older backups can carry a single CDN URL inside a binary record or JSON text.
+    // If the record is ambiguous, leave it unresolved instead of showing another photo.
+    let structured_content = content.starts_with(['{', '[']).then_some(content);
+    let binary = attachment.map(String::from_utf8_lossy);
+    let mut found = is_photo_url(content).then(|| content.to_owned());
+    for source in binary.as_deref().into_iter().chain(structured_content) {
+        let unescaped = source.replace(r"\/", "/");
+        for (start, _) in unescaped.match_indices("https://") {
+            let tail = &unescaped[start..];
+            let end = tail
+                .find(|c: char| {
+                    !c.is_ascii_graphic() || matches!(c, '"' | '\'' | '\\' | '<' | '>' | '{' | '}' | '[' | ']' | ')')
+                })
+                .unwrap_or(tail.len());
+            let url = &tail[..end];
+            if is_photo_url(url) {
+                if found.as_deref().is_some_and(|previous| previous != url) {
+                    return None;
+                }
+                found = Some(url.to_owned());
+            }
+        }
+    }
+    found
+}
+
 /// Download, decrypt, decompress and ingest a mobile backup container (.db.crypt)
 /// into `accounts/<uin>_history.db` and hydrate `accounts/<uin>_threads.json`.
 pub async fn import_mobile_backup_container(
@@ -1730,6 +1781,8 @@ pub async fn import_mobile_backup_container(
     let my_name = s.login.as_ref().map(|l| l.display_name.clone()).unwrap_or_else(|| "Tôi".into());
     let mut cached_threads = crate::chat::load_threads_cache_for(&uin);
     let mut total_imported = 0;
+    let mut imported_photo_sources = 0;
+    let mut photos_without_source = 0;
 
     for (name, temp_db_path, file_fid, is_group_db) in extracted_files {
         let Some(thread_id) = id_map.get(&name).cloned() else {
@@ -1796,6 +1849,19 @@ pub async fn import_mobile_backup_container(
 
             let mut text = content_opt.unwrap_or_default().trim().to_string();
             let mut msg_type = "webchat".to_string();
+            let photo_url = if msg_type_num == 3 || text == "[Hình ảnh]" {
+                msg_type = "chat.photo".to_string();
+                let url = backup_photo_url(&text, bin_net_opt.as_deref());
+                if text.is_empty()
+                    || url.as_deref() == Some(text.as_str())
+                    || (url.is_some() && text.starts_with('{'))
+                {
+                    text = "[Hình ảnh]".to_string();
+                }
+                url
+            } else {
+                None
+            };
 
             if text.is_empty() {
                 if let Some(bn) = &bin_net_opt {
@@ -1809,9 +1875,6 @@ pub async fn import_mobile_backup_container(
                     } else if msg_type_num == 10 {
                         msg_type = "chat.sticker".to_string();
                         text = "[Nhãn dán]".to_string();
-                    } else if msg_type_num == 3 {
-                        msg_type = "chat.photo".to_string();
-                        text = "[Hình ảnh]".to_string();
                     } else if msg_type_num == 12 {
                         msg_type = "chat.link".to_string();
                         text = "[Liên kết]".to_string();
@@ -1822,8 +1885,6 @@ pub async fn import_mobile_backup_container(
             if text.is_empty() {
                 if msg_type_num == 10 {
                     text = "[Nhãn dán]".to_string();
-                } else if msg_type_num == 3 {
-                    text = "[Hình ảnh]".to_string();
                 } else if msg_type_num == 12 {
                     text = "[Liên kết]".to_string();
                 }
@@ -1844,9 +1905,19 @@ pub async fn import_mobile_backup_container(
             if store.upsert_message(&sm).unwrap_or(false) {
                 total_imported += 1;
             }
+            if let Some(url) = photo_url {
+                imported_photo_sources += usize::from(store.fill_backup_photo_source(
+                    &sm.thread_id, &sm.msg_id, &url,
+                ).unwrap_or(false));
+            } else if sm.msg_type == "chat.photo" {
+                photos_without_source += 1;
+            }
         }
     }
 
+    crate::logger::log_sync(&format!(
+        "backup: {imported_photo_sources} nguồn ảnh đã lưu, {photos_without_source} tin ảnh trong gói thiếu nguồn"
+    ));
     let _ = std::fs::remove_dir_all(&temp_dir);
 
     let _ = store.hydrate_threads(&mut cached_threads, 50);
@@ -2558,7 +2629,7 @@ fn parse_proto_attach(buf: &[u8]) -> Option<ParsedProtoAttach> {
                 let (len, next) = parse_vli(buf, offset)?;
                 offset = next;
                 let len = len as usize;
-                if offset + len > buf.len() { return None; }
+                if len > buf.len() - offset { return None; }
                 let s = String::from_utf8_lossy(&buf[offset..offset + len]).into_owned();
                 offset += len;
                 match field_num {
@@ -2602,7 +2673,7 @@ fn parse_proto_quote(buf: &[u8]) -> Option<ParsedProtoQuote> {
                 let (len, next) = parse_vli(buf, offset)?;
                 offset = next;
                 let len = len as usize;
-                if offset + len > buf.len() {
+                if len > buf.len() - offset {
                     return None;
                 }
                 let s = String::from_utf8_lossy(&buf[offset..offset + len]).into_owned();
@@ -2641,7 +2712,7 @@ fn parse_proto_metadata(buf: &[u8]) -> Option<(Vec<ParsedProtoAttach>, Option<Pa
                 let (len, next) = parse_vli(buf, offset)?;
                 offset = next;
                 let len = len as usize;
-                if offset + len > buf.len() { return None; }
+                if len > buf.len() - offset { return None; }
                 if field_num == 1 {
                     if let Some(att) = parse_proto_attach(&buf[offset..offset + len]) {
                         attaches.push(att);
@@ -3803,6 +3874,47 @@ pub(crate) async fn import_sync_v2_messages_inner(
 #[cfg(test)]
 mod container_toc_tests {
     use super::*;
+
+    #[test]
+    fn backup_photo_source_is_recognized_and_repairs_old_placeholder() {
+        use crate::store::{MessageStore, StoredMessage};
+
+        let url = "https://photo-stal-7.zdn.vn/example.jpg?token=abc";
+        let mut proto = vec![0x32, url.len() as u8];
+        proto.extend(url.as_bytes());
+        assert_eq!(backup_photo_url("[Hình ảnh]", Some(&proto)).as_deref(), Some(url));
+        assert_eq!(
+            backup_photo_url(r#"{"href":"https:\/\/photo-stal-7.zdn.vn\/example.jpg?token=abc"}"#, None)
+                .as_deref(),
+            Some(url)
+        );
+        assert!(backup_photo_url("https://photo-stal-7.zdn.vn.example.org/example.jpg", None).is_none());
+        assert!(backup_photo_url(
+            "", Some(format!("{url} https://photo-stal-7.zdn.vn/another.jpg").as_bytes())
+        ).is_none());
+        assert!(backup_photo_url("[Hình ảnh]", None).is_none());
+
+        let mut store = MessageStore::open(":memory:").unwrap();
+        let old = StoredMessage {
+            msg_id: "100".into(),
+            thread_id: "10".into(),
+            sender_id: "7".into(),
+            sender_name: String::new(),
+            text: "[Hình ảnh]".into(),
+            msg_type: "webchat".into(),
+            ts: 100,
+            is_outgoing: false,
+            raw_json: r#"{"is_starred":true}"#.into(),
+        };
+        assert!(store.upsert_message(&old).unwrap());
+        assert!(store.fill_backup_photo_source("10", "100", url).unwrap());
+        assert!(!store.fill_backup_photo_source("10", "100", "different").unwrap());
+        let mut threads = vec![Thread { id: "10".into(), ..Thread::default() }];
+        store.hydrate_threads(&mut threads, 10).unwrap();
+        let message = &threads[0].messages[0];
+        assert_eq!(message.link_url.as_deref(), Some(url));
+        assert!(message.is_starred);
+    }
 
     fn build(variant: u8, pad: usize, le: bool) -> Vec<u8> {
         let w = |v: u32| if le { v.to_le_bytes() } else { v.to_be_bytes() };

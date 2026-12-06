@@ -2423,6 +2423,13 @@ pub(super) fn render_message_body(
             }
             return body_action;
         }
+        if trimmed_text == "[Hình ảnh]" {
+            ui.add(egui::Label::new(
+                RichText::new("Ảnh chưa có nguồn").size(13.0).color(meta_col),
+            ).wrap())
+            .on_hover_text("Dữ liệu đồng bộ của tin này chưa có địa chỉ ảnh.");
+            return None;
+        }
     }
     // Classified File / Video / Voice / Doc Attachment Card (#74 follow-up)
     if let Some(kind) = classify_attachment(msg) {

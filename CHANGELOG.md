@@ -3,6 +3,13 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.15] - 2026-12-06
+
+### Fixed
+
+- Preserve available photo links when importing phone backups, and fill in missing links on previously imported messages when syncing again.
+- Show when an imported photo has no source in the synced data.
+
 ## [1.1.14] - 2026-12-05
 
 ### Fixed
