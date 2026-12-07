@@ -9372,11 +9372,10 @@ impl ZaloGuiApp {
             self.selected_thread_index = 0;
             self.qr_texture = None;
             self.login_status_msg.clear();
-            self.qr_status = "Đang xin mã QR mới…".into();
+            self.qr_status = "Chọn tài khoản đã lưu hoặc tạo mã QR để đăng nhập.".into();
             self.status_msg = "Đã đăng xuất".into();
             if let Some(tx) = WORKER_TX.get() {
                 let _ = tx.send(WorkerCmd::Logout);
-                let _ = tx.send(WorkerCmd::RequestQr);
             }
         } else if cancel || !open {
             self.logout_confirm_open = false;
@@ -9388,7 +9387,7 @@ impl ZaloGuiApp {
         ui: &mut egui::Ui,
         pal: &ThemePalette,
     ) {
-        let saved = crate::account_manager::list_saved_accounts(&self.user_uin);
+        let saved = crate::account_manager::list_saved_accounts("");
         if saved.is_empty() {
             return;
         }
@@ -9496,7 +9495,7 @@ impl ZaloGuiApp {
                                             .rounding(Rounding::same(6.0))
                                             .min_size(Vec2::new(82.0, 28.0));
                                             if ui
-                                                .add(login_btn)
+                                                .add_enabled(!self.login_in_progress, login_btn)
                                                 .on_hover_cursor(CursorIcon::PointingHand)
                                                 .on_hover_text("Đăng nhập ngay bằng phiên đã lưu")
                                                 .clicked()
@@ -9514,7 +9513,9 @@ impl ZaloGuiApp {
 
         if let Some(target_uin) = switch_to_uin {
             self.pending_add_account_uin = None;
-            self.status_msg = "Đang khôi phục phiên đăng nhập đã lưu…".into();
+            self.login_in_progress = true;
+            self.qr_status = "Đang khôi phục phiên đăng nhập đã lưu…".into();
+            self.status_msg = self.qr_status.clone();
             if let Some(tx) = WORKER_TX.get() {
                 let _ = tx.send(WorkerCmd::SwitchAccount { target_uin });
             }

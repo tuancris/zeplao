@@ -1342,7 +1342,7 @@ pub(super) fn render_unread_icon(unread_count: usize, with_app_icon: bool) -> Op
         }
     };
 
-    let px_scale: i32 = 2;
+    let px_scale: i32 = if with_app_icon { 2 } else { 3 };
     let glyph_w: i32 = 3 * px_scale;
     let glyph_h: i32 = 5 * px_scale;
     let gap: i32 = px_scale;

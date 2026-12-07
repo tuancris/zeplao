@@ -450,14 +450,21 @@ fn qa_multi_account_snapshot_list_switch_and_delete_lifecycle() {
 
     let test_result = std::panic::catch_unwind(|| {
         // 1) Khởi tạo dữ liệu legacy root cho tài khoản 1 (UIN: 111000111) -> migrate 1 lần sang `accounts/`
-        let session_acc1 = json!({
-            "login": {
-                "uin": "111000111",
-                "display_name": "Tài Khoản Số 1",
-                "avatar": "https://ava.zdn.vn/acc1.jpg"
-            }
-        });
-        std::fs::write("session.json", session_acc1.to_string()).unwrap();
+        use zalo_rust::session::{LoginInfo, Session};
+
+        let make_session = |uin: &str, display_name: &str| {
+            let mut session = Session::new(false, false, false).unwrap();
+            session.login = Some(LoginInfo {
+                uin: uin.to_owned(),
+                display_name: display_name.to_owned(),
+                ..LoginInfo::default()
+            });
+            session.set_zpw_sek("test-session-token".to_owned());
+            session
+        };
+        let mut session_acc1 = make_session("111000111", "Tài Khoản Số 1");
+        session_acc1.mark_expired();
+        session_acc1.save_to_file("session.json").unwrap();
         std::fs::write("threads_cache.json", r#"[{"id":"thread_acc1"}]"#).unwrap();
         std::fs::write("zalo_history.db", b"sqlite_acc1_bytes").unwrap();
 
@@ -475,14 +482,8 @@ fn qa_multi_account_snapshot_list_switch_and_delete_lifecycle() {
 
         // 2) Tài khoản 2 (UIN: 222000222): lưu trực tiếp vào `accounts/222000222_*`.
         // Dù root có file cũ còn sót cũng KHÔNG được ghi đè lên tài khoản 2.
-        let session_acc2 = json!({
-            "login": {
-                "uin": "222000222",
-                "display_name": "Tài Khoản Số 2",
-                "avatar": "https://ava.zdn.vn/acc2.jpg"
-            }
-        });
-        std::fs::write("session.json", session_acc2.to_string()).unwrap();
+        let session_acc2 = make_session("222000222", "Tài Khoản Số 2");
+        session_acc2.save_to_file("session.json").unwrap();
         std::fs::write("accounts/222000222_threads.json", r#"[{"id":"thread_acc2"}]"#).unwrap();
         std::fs::write("accounts/222000222_history.db", b"sqlite_acc2_bytes").unwrap();
         std::fs::write("zalo_history.db", b"stale_leak_bytes").unwrap();
@@ -505,12 +506,17 @@ fn qa_multi_account_snapshot_list_switch_and_delete_lifecycle() {
         assert!(acc2_prof.is_current);
 
         // Chuyển đổi nhanh từ tài khoản 2 sang tài khoản 1 (cô lập, không tạo lại cache chung ở root)
-        switch_to_account("222000222", "111000111").unwrap();
+        let mut restored = Session::new(false, false, false).unwrap();
+        restored.load_from_file("accounts/111000111.json").unwrap();
+        assert!(restored.is_expired_marked());
+        restored.clear_expired();
+        switch_to_account("222000222", &restored).unwrap();
         assert_eq!(zalo_rust::account_manager::active_uin(), "111000111");
 
         let active_session: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string("session.json").unwrap()).unwrap();
         assert_eq!(active_session["login"]["uin"], "111000111");
+        assert!(active_session.get("expired_at").is_none());
         assert!(!std::path::Path::new("threads_cache.json").exists());
         assert!(!std::path::Path::new("zalo_history.db").exists());
         assert_eq!(
@@ -523,7 +529,7 @@ fn qa_multi_account_snapshot_list_switch_and_delete_lifecycle() {
         );
 
         // Chuyển ngược lại sang tài khoản 2 để xác nhận dữ liệu cả hai bên vẫn cô lập toàn vẹn
-        switch_to_account("111000111", "222000222").unwrap();
+        switch_to_account("111000111", &session_acc2).unwrap();
         assert_eq!(zalo_rust::account_manager::active_uin(), "222000222");
         let active_session_2: serde_json::Value =
             serde_json::from_str(&std::fs::read_to_string("session.json").unwrap()).unwrap();
@@ -538,7 +544,7 @@ fn qa_multi_account_snapshot_list_switch_and_delete_lifecycle() {
         );
 
         // Chuyển sang UIN không tồn tại phải trả lỗi an toàn
-        assert!(switch_to_account("222000222", "999999999").is_err());
+        assert!(switch_to_account("222000222", &Session::new(false, false, false).unwrap()).is_err());
 
         // Xóa tài khoản 1 khỏi danh sách lưu
         delete_saved_account("111000111").unwrap();

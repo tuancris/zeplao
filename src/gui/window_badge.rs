@@ -35,11 +35,16 @@ impl Icon {
         let mut badge = super::theme::render_unread_icon(unread, with_app_icon)?;
         if !with_app_icon {
             let rgba = image::RgbaImage::from_raw(badge.width, badge.height, badge.rgba)?;
-            badge.rgba = image::imageops::crop_imm(&rgba, 6, 13, 52, 38)
-                .to_image()
-                .into_raw();
-            badge.width = 52;
-            badge.height = 38;
+            let square = image::imageops::crop_imm(&rgba, 8, 8, 48, 48).to_image();
+            badge.rgba = image::imageops::resize(
+                &square,
+                size as u32,
+                size as u32,
+                image::imageops::FilterType::Lanczos3,
+            )
+            .into_raw();
+            badge.width = size as u32;
+            badge.height = size as u32;
         }
         let mut png = Vec::new();
         image::codecs::png::PngEncoder::new(&mut png)
@@ -107,5 +112,14 @@ pub(super) fn set_taskbar(hwnd: usize, unread: usize) -> windows::core::Result<(
             CoUninitialize();
         }
         result
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn creates_native_icons_for_unread_badges() {
+    for unread in [1, 42, 100] {
+        assert!(Icon::from_badge(unread, false, 16).is_some());
+        assert!(Icon::from_badge(unread, true, 32).is_some());
     }
 }

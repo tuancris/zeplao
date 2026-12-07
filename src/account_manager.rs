@@ -573,25 +573,18 @@ pub fn sync_background_account_snapshot(uin: &str, epoch_at_read: u64) -> Result
     )
 }
 
-/// Switch to a target account:
-/// 1. Saves current account's `session.json` snapshot (if `session.json` matches `current_uin`)
-/// 2. Removes stale root `threads_cache.json` / `zalo_history.db` so accounts stay strictly isolated
-/// 3. Restores `accounts/<target_uin>.json` into `session.json`
-pub fn switch_to_account(current_uin: &str, target_uin: &str) -> Result<()> {
+/// Save a verified account as the active session, preserving the previous account.
+pub fn switch_to_account(current_uin: &str, target: &crate::session::Session) -> Result<()> {
+    let target_uin = target.login.as_ref().map(|login| login.uin.as_str()).unwrap_or_default();
     if !is_safe_uin(target_uin) {
-        anyhow::bail!("Target UIN không hợp lệ");
+        anyhow::bail!("Tài khoản đã lưu không hợp lệ");
     }
-    if is_safe_uin(current_uin) {
-        let _ = save_current_account_snapshot(current_uin);
+    let _wipe_guard = lock_credential_wipe();
+    if current_uin != target_uin && is_safe_uin(current_uin) {
+        save_current_account_snapshot_unlocked(Path::new("."), current_uin)?;
     }
+    target.save_to_file("session.json")?;
     remove_legacy_shared_caches();
-
-    let target_session = session_snapshot_path(target_uin);
-    if !target_session.exists() {
-        anyhow::bail!("Không tìm thấy dữ liệu phiên của tài khoản {target_uin}");
-    }
-    let text = std::fs::read_to_string(&target_session)?;
-    crate::data_dir::write_private_atomic(Path::new("session.json"), text.as_bytes())?;
     set_active_uin(target_uin);
     Ok(())
 }

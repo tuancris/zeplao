@@ -742,6 +742,7 @@ pub enum GuiEvent {
         avatar: Option<String>,
     },
     LoginFailed(String),
+    SavedSessionFailed(String),
     ThreadsUpdated(Vec<Thread>),
     /// A batch received directly from a live message transport.
     LiveThreadsUpdated(Vec<Thread>),
@@ -2342,9 +2343,8 @@ impl ZaloGuiApp {
 
         let (tx, rx) = channel();
 
-        // A session the server already refused is not "logged in": jump straight to the
-        // login prompt instead of re-testing it (#21).
-        let is_logged_in = session.login.is_some() && !session.is_expired_marked();
+        // Open the last account and its local history while the worker rechecks credentials.
+        let is_logged_in = session.login.is_some();
         let (user_name, user_uin, user_avatar) = session
             .login
             .as_ref()
@@ -2445,7 +2445,11 @@ impl ZaloGuiApp {
             login_in_progress: false,
             login_status_msg: String::new(),
             qr_texture: None,
-            qr_status: "Đang tạo mã QR đăng nhập…".into(),
+            qr_status: if has_creds {
+                "Chọn tài khoản đã lưu hoặc tạo mã QR để đăng nhập.".into()
+            } else {
+                "Đang tạo mã QR đăng nhập…".into()
+            },
             threads,
             reaction_inbox: crate::reactions::ReactionInbox::default(),
 
@@ -2470,7 +2474,11 @@ impl ZaloGuiApp {
             active_call: None,
             image_viewer: None,
             video_player: None,
-            status_msg: "Trực tuyến · Sẵn sàng".into(),
+            status_msg: if is_logged_in {
+                "Đang kết nối với Zalo…".into()
+            } else {
+                "Chưa đăng nhập".into()
+            },
             info_drawer_open: loaded_settings.info_drawer_open,
             sidebar_collapsed: false,
             last_sidebar_rail: false,
@@ -2716,7 +2724,7 @@ impl ZaloGuiApp {
         if let Some(wtx) = WORKER_TX.get() {
             if is_logged_in {
                 let _ = wtx.send(WorkerCmd::RefreshThreads);
-            } else {
+            } else if !has_creds {
                 let _ = wtx.send(WorkerCmd::RequestQr);
             }
             let _ = wtx.send(WorkerCmd::CheckForUpdates { silent: true });
@@ -3892,7 +3900,9 @@ impl ZaloGuiApp {
         self.unlocked_hidden_threads.clear();
         self.hidden_pin_modal = None;
         self.hidden_pin_search_cache = (String::new(), false);
-        self.qr_status = "Đang xin mã QR mới…".into();
+        self.login_in_progress = false;
+        self.qr_texture = None;
+        self.qr_status = "Chọn tài khoản đã lưu hoặc tạo mã QR để đăng nhập.".into();
         self.status_msg = "Đã đăng xuất".into();
         // Đăng xuất → cache nhóm không còn giá trị.
         self.group_note_drafts.clear();
@@ -4102,6 +4112,13 @@ impl ZaloGuiApp {
                     self.status_msg = "Trực tuyến · Đồng bộ thời gian thực".into();
                     if !self.app_locked {
                         self.app_lock_ui.last_activity_ui_time = ctx.input(|i| i.time);
+                    }
+                }
+                GuiEvent::SavedSessionFailed(error) => {
+                    self.login_in_progress = false;
+                    self.status_msg = error.clone();
+                    if !self.is_logged_in {
+                        self.qr_status = error;
                     }
                 }
                 GuiEvent::LoginFailed(err) => {
@@ -4568,14 +4585,12 @@ impl ZaloGuiApp {
                     self.status_msg = format!("Trực tuyến · Cập nhật {}", crate::ui::clock());
                 }
                 GuiEvent::SessionExpired(reason) => {
-                    let was_logged_in = self.is_logged_in;
                     self.is_logged_in = false;
-                    if was_logged_in || self.qr_texture.is_none() {
-                        self.qr_texture = None;
-                        self.qr_status =
-                            format!("{reason} — Quét mã QR bên dưới để khôi phục phiên trực tuyến.");
-                    }
-                    self.status_msg = format!("{reason} (Lịch sử tin nhắn vẫn được bảo toàn)");
+                    self.login_in_progress = false;
+                    self.qr_texture = None;
+                    self.qr_status = format!("{reason}. Chọn Tạo mã QR để đăng nhập lại.");
+                    self.status_msg = reason;
+                    self.refresh_saved_credentials_cache();
                 }
                 GuiEvent::SessionUnreachable(reason) => {
                     // Only the network failed: stay logged in, keep the thread list, and
@@ -4630,6 +4645,8 @@ impl ZaloGuiApp {
                     self.flush_group_note_pending();
                     self.persist_threads_now();
                     self.is_logged_in = true;
+                    self.login_in_progress = false;
+                    self.qr_texture = None;
                     self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
                     self.user_uin = uin;
@@ -7040,7 +7057,9 @@ impl ZaloGuiApp {
         #[cfg(windows)]
         if let Some(tray) = self.windows_tray.as_ref() {
             tray.set_unread(unread);
-        } else {
+        }
+        #[cfg(windows)]
+        {
             let hwnd = self.resolve_windows_hwnd();
             if hwnd != 0 {
                 let _ = window_badge::set_taskbar(hwnd, unread);
@@ -7916,7 +7935,11 @@ impl ZaloGuiApp {
                                             ui.painter().text(
                                                 rect.center(),
                                                 egui::Align2::CENTER_CENTER,
-                                                "Đang tải mã QR…",
+                                                if self.login_in_progress {
+                                                    "Đang tải mã QR…"
+                                                } else {
+                                                    "Mã QR đăng nhập"
+                                                },
                                                 FontId::proportional(14.5),
                                                 pal.text_secondary,
                                             );
@@ -7930,8 +7953,16 @@ impl ZaloGuiApp {
                                         );
                                         ui.add_space(12.0);
 
+                                        let cooldown = worker::qr_cooldown_remaining_secs();
+                                        if cooldown.is_some() {
+                                            ui.ctx().request_repaint_after(Duration::from_secs(1));
+                                        }
+                                        let qr_button_label = cooldown.map_or_else(
+                                            || "Tạo / Làm mới mã QR".to_owned(),
+                                            |seconds| format!("Thử lại sau {seconds} giây"),
+                                        );
                                         let refresh_btn = egui::Button::new(
-                                            RichText::new("Tạo / Làm mới mã QR")
+                                            RichText::new(qr_button_label)
                                                 .size(13.5)
                                                 .color(pal.primary_fg)
                                                 .strong(),
@@ -7941,7 +7972,7 @@ impl ZaloGuiApp {
                                         .min_size(Vec2::new(card_w.min(220.0), 36.0));
 
                                         if ui
-                                            .add_enabled(!self.login_in_progress, refresh_btn)
+                                            .add_enabled(!self.login_in_progress && cooldown.is_none(), refresh_btn)
                                             .on_hover_cursor(CursorIcon::PointingHand)
                                             .clicked()
                                         {
@@ -8164,7 +8195,7 @@ impl ZaloGuiApp {
         self.qr_status = "Đang xin mã QR mới…".into();
         self.status_msg = "Đang xin mã QR đăng nhập tài khoản mới…".into();
         if let Some(tx) = WORKER_TX.get() {
-            let _ = tx.send(WorkerCmd::RequestQr);
+            let _ = tx.send(WorkerCmd::RequestQrForNewAccount);
         }
     }
 

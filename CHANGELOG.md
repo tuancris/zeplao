@@ -3,6 +3,13 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.16] - 2026-12-07
+
+### Fixed
+
+- Reopen the last signed-in account after a restart or update. Preserve the session when Zalo cannot be reached, and request a new QR code only when selected on the saved-account screen.
+- Show readable Windows unread counts on both the taskbar and the notification-area icon.
+
 ## [1.1.15] - 2026-12-06
 
 ### Fixed
