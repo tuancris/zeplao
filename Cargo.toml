@@ -1,6 +1,6 @@
 [package]
 name = "zeplao"
-version = "1.1.17"
+version = "1.1.18"
 edition = "2021"
 authors = ["ZepLao contributors", "TIPC1110 (ctdozlite)", "Đỗ Thành (thanhdo1110, ctdozlite)"]
 description = "ZepLao - unofficial native multi-account messaging client compatible with Zalo (Windows, macOS). Not affiliated with VNG/Zalo. Based on ctdozlite."

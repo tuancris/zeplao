@@ -3,6 +3,12 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.18] - 2026-12-07
+
+### Fixed
+
+- Redraw the Windows unread badge on the taskbar and in the notification area with hinted Segoe UI Bold, so the number is as sharp as other Windows text. Counts above 99 show "99+" at 125 % display scaling and above, and "9+" on the 16 px badge at 100 %. macOS is unchanged.
+
 ## [1.1.17] - 2026-12-07
 
 ### Fixed

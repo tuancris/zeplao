@@ -1223,8 +1223,8 @@ pub fn load_app_icon() -> Option<egui::IconData> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(super) fn unread_glyph_rows(ch: char) -> [u8; 5] {
+#[cfg(not(any(target_os = "macos", windows)))]
+fn unread_glyph_rows(ch: char) -> [u8; 5] {
     match ch {
         '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
         '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
