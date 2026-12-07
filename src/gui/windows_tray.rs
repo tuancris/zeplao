@@ -141,7 +141,8 @@ impl Tray {
         // SAFETY: The GUI thread owns the class and keeps callbacks alive until DestroyWindow.
         unsafe {
             let instance = GetModuleHandleW(std::ptr::null());
-            let loaded_icon = LoadIconW(instance, 1_usize as windows_sys::core::PCWSTR);
+            let small_size = GetSystemMetrics(SM_CXSMICON).max(16);
+            let loaded_icon = super::window_badge::load_app_icon(small_size);
             let icon = if loaded_icon.is_null() {
                 LoadIconW(null_mut(), IDI_APPLICATION)
             } else {
@@ -248,7 +249,12 @@ impl Tray {
     }
 
     pub(super) fn set_unread(&self, unread: usize) {
-        let badge = (unread != 0).then(|| super::window_badge::Icon::from_badge(unread, true, 32)).flatten();
+        let badge = (unread != 0)
+            .then(|| {
+                let size = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
+                super::window_badge::Icon::from_badge(unread, true, size)
+            })
+            .flatten();
         let mut data = icon_data(self.hwnd);
         data.uFlags = NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.hIcon = badge.as_ref().map_or(self.icon, |icon| icon.raw());

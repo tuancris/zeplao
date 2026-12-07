@@ -3,6 +3,12 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.17] - 2026-12-07
+
+### Fixed
+
+- Draw larger, high-contrast unread counts at the Windows taskbar and notification-area icon sizes.
+
 ## [1.1.16] - 2026-12-07
 
 ### Fixed

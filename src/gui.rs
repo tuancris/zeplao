@@ -354,7 +354,9 @@ mod win32_frameless {
         w_param: usize,
         l_param: isize,
     ) -> isize {
-        if TASKBAR_CREATED.get().is_some_and(|registered| *registered == msg && msg != 0) {
+        if msg == windows_sys::Win32::UI::WindowsAndMessaging::WM_DPICHANGED
+            || TASKBAR_CREATED.get().is_some_and(|registered| *registered == msg && msg != 0)
+        {
             TASKBAR_BADGE_DIRTY.store(true, Ordering::Relaxed);
         }
         if msg == WM_STYLECHANGING && l_param != 0 {
@@ -7042,6 +7044,10 @@ impl ZaloGuiApp {
     fn sync_unread_badge(&mut self, ctx: &egui::Context) {
         #[cfg(windows)]
         if win32_frameless::take_taskbar_badge_dirty() {
+            let hwnd = self.resolve_windows_hwnd();
+            if hwnd != 0 {
+                window_badge::set_window_icons(hwnd);
+            }
             self.last_synced_icon_unread = None;
         }
         let unread: usize = self.unread_counts.values().chain(self.background_unread.values()).sum();
@@ -7105,6 +7111,9 @@ impl ZaloGuiApp {
             if hwnd != 0 {
                 let (newly_subclassed, style_changed) =
                     win32_frameless::install_frameless_subclass(hwnd);
+                if newly_subclassed {
+                    window_badge::set_window_icons(hwnd);
+                }
                 if newly_subclassed || style_changed {
                     ctx.request_repaint();
                 }

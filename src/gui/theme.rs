@@ -1223,9 +1223,27 @@ pub fn load_app_icon() -> Option<egui::IconData> {
     })
 }
 
+#[cfg(not(target_os = "macos"))]
+pub(super) fn unread_glyph_rows(ch: char) -> [u8; 5] {
+    match ch {
+        '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
+        '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
+        '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
+        '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
+        '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
+        '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
+        '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
+        '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
+        '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
+        '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
+        '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
+        _ => [0; 5],
+    }
+}
+
 /// Render a dynamic 64x64 RGBA window/taskbar icon with a crisp anti-aliased red unread badge
 /// (`1`..`99+`) using a 3x5 bitmap pixel font renderer.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 pub fn load_app_icon_with_badge(unread_count: usize) -> Option<egui::IconData> {
     if unread_count == 0 {
         return load_app_icon();
@@ -1233,8 +1251,8 @@ pub fn load_app_icon_with_badge(unread_count: usize) -> Option<egui::IconData> {
     render_unread_icon(unread_count, true)
 }
 
-#[cfg(not(target_os = "macos"))]
-pub(super) fn render_unread_icon(unread_count: usize, with_app_icon: bool) -> Option<egui::IconData> {
+#[cfg(not(any(target_os = "macos", windows)))]
+fn render_unread_icon(unread_count: usize, with_app_icon: bool) -> Option<egui::IconData> {
     let size: u32 = 64;
     let mut rgba = if with_app_icon {
         let base = image::load_from_memory(APP_ICON_PNG).ok()?.into_rgba8();
@@ -1325,23 +1343,6 @@ pub(super) fn render_unread_icon(unread_count: usize, with_app_icon: bool) -> Op
         }
     }
 
-    let glyph_rows = |ch: char| -> [u8; 5] {
-        match ch {
-            '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
-            '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
-            '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
-            '3' => [0b111, 0b001, 0b111, 0b001, 0b111],
-            '4' => [0b101, 0b101, 0b111, 0b001, 0b001],
-            '5' => [0b111, 0b100, 0b111, 0b001, 0b111],
-            '6' => [0b111, 0b100, 0b111, 0b101, 0b111],
-            '7' => [0b111, 0b001, 0b010, 0b010, 0b010],
-            '8' => [0b111, 0b101, 0b111, 0b101, 0b111],
-            '9' => [0b111, 0b101, 0b111, 0b001, 0b111],
-            '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
-            _ => [0; 5],
-        }
-    };
-
     let px_scale: i32 = if with_app_icon { 2 } else { 3 };
     let glyph_w: i32 = 3 * px_scale;
     let glyph_h: i32 = 5 * px_scale;
@@ -1351,7 +1352,7 @@ pub(super) fn render_unread_icon(unread_count: usize, with_app_icon: bool) -> Op
     let start_y: i32 = (cy - (glyph_h as f32) * 0.5).round() as i32;
 
     for (idx, ch) in chars.iter().enumerate() {
-        let rows = glyph_rows(*ch);
+        let rows = unread_glyph_rows(*ch);
         let gx = start_x + (idx as i32) * (glyph_w + gap);
         for (r, mask) in rows.iter().enumerate() {
             for c in 0..3_i32 {
