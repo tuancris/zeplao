@@ -301,12 +301,26 @@ impl Domains {
                 self.conversation = v;
             }
         }
+        // `aext` (Zalo PC `getDomainAuthenExtra`) serves `/api/exta/rnw` session renewal.
+        let aext_urls = map.get("aext").map(all_urls).unwrap_or_default();
+        if !aext_urls.is_empty() {
+            self.service_map_candidates.insert("aext".into(), aext_urls);
+        }
         // `group_poll` has no dedicated slot: its hosts are only failover candidates.
         let poll_urls = map.get("group_poll").map(all_urls).unwrap_or_default();
         if !poll_urls.is_empty() {
             self.service_map_candidates
                 .insert("group_poll".into(), poll_urls);
         }
+    }
+
+    /// Host for `/api/exta/rnw`: the server's `aext` entry, else Zalo PC's default.
+    pub fn authen_extra(&self) -> String {
+        self.service_map_candidates
+            .get("aext")
+            .and_then(|urls| urls.first())
+            .cloned()
+            .unwrap_or_else(|| "https://aextra-wpa.chat.zalo.me".to_owned())
     }
 
     /// Primary slot value for a named endpoint key.
@@ -533,6 +547,17 @@ pub struct SavedSession {
     /// Optional HTTP/HTTPS/SOCKS5 proxy URL configured for this account/profile (#64).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
+    /// `zpw_kt` from the login response: the refresh token Zalo PC trades for a fresh
+    /// `zpw_sek` via `/api/exta/rnw`. Absent in files from older builds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_token: Option<String>,
+    /// Epoch seconds of the last successful `/api/exta/rnw` (or of the login that issued
+    /// `refresh_token`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_renew_at: Option<i64>,
+    /// `settings.authen.end_ts` from `getLoginInfo`, normalised to epoch seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_end_ts: Option<i64>,
 }
 
 #[derive(Clone)]
@@ -559,6 +584,12 @@ pub struct Session {
     pub expired_at: Option<i64>,
     /// Optional outbound proxy URL (`http://`, `https://`, `socks5://`, `socks5h://`) for multi-account setups (#64).
     pub proxy_url: Option<String>,
+    /// Refresh token (`zpw_kt`) used to renew `zpw_sek` before it expires.
+    pub refresh_token: Option<String>,
+    /// Epoch seconds of the last renewal (or of the login that issued the token).
+    pub last_renew_at: Option<i64>,
+    /// Server-reported session end (`settings.authen.end_ts`), epoch seconds.
+    pub session_end_ts: Option<i64>,
 }
 
 /// Normalize and validate a proxy URL string (`http://`, `https://`, `socks5://`, `socks5h://`, or `host:port`, #64).
@@ -749,6 +780,9 @@ impl Session {
             dump_raw,
             expired_at: None,
             proxy_url: env_proxy,
+            refresh_token: None,
+            last_renew_at: None,
+            session_end_ts: None,
         })
     }
 
@@ -1035,6 +1069,9 @@ impl Session {
     pub fn logout(&mut self) {
         self.login = None;
         self.zpw_sek = None;
+        self.refresh_token = None;
+        self.last_renew_at = None;
+        self.session_end_ts = None;
         self.secret_key = None;
         self.session_key = None;
         self.jar = Arc::new(Jar::default());
@@ -1059,6 +1096,9 @@ impl Session {
             domains: self.domains.clone(),
             expired_at: self.expired_at,
             proxy_url: self.proxy_url.clone(),
+            refresh_token: self.refresh_token.clone(),
+            last_renew_at: self.last_renew_at,
+            session_end_ts: self.session_end_ts,
         };
         let text = serde_json::to_string_pretty(&saved)?;
         crate::data_dir::write_private_atomic(std::path::Path::new(path), text.as_bytes())?;
@@ -1131,6 +1171,9 @@ impl Session {
         }
         self.session_key = saved.session_key;
         self.expired_at = saved.expired_at;
+        self.refresh_token = saved.refresh_token.filter(|t| !t.is_empty());
+        self.last_renew_at = saved.last_renew_at;
+        self.session_end_ts = saved.session_end_ts;
         let sek = saved
             .zpw_sek
             .filter(|s| !s.is_empty())

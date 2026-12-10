@@ -9464,22 +9464,42 @@ impl ZaloGuiApp {
                                     ui.with_layout(
                                         Layout::right_to_left(Align::Center),
                                         |ui| {
-                                            let del_btn = egui::Button::new(
-                                                RichText::new("🗑")
-                                                    .size(12.0)
-                                                    .color(pal.danger_text),
-                                            )
-                                            .fill(pal.soft_tint(pal.danger))
-                                            .stroke(Stroke::new(
-                                                0.8_f32,
-                                                pal.soft_stroke(pal.danger),
-                                            ))
-                                            .rounding(Rounding::same(6.0))
-                                            .min_size(Vec2::new(28.0, 28.0));
-                                            if ui
-                                                .add(del_btn)
+                                            let (delete_rect, delete_response) = ui.allocate_exact_size(
+                                                Vec2::splat(30.0),
+                                                Sense::click(),
+                                            );
+                                            let delete_label = "Xóa tài khoản này khỏi thiết bị";
+                                            delete_response.widget_info(|| {
+                                                egui::WidgetInfo::labeled(
+                                                    egui::WidgetType::Button,
+                                                    true,
+                                                    delete_label,
+                                                )
+                                            });
+                                            let highlighted =
+                                                delete_response.hovered() || delete_response.has_focus();
+                                            if highlighted {
+                                                ui.painter().rect(
+                                                    delete_rect,
+                                                    Rounding::same(6.0),
+                                                    pal.soft_tint(pal.danger),
+                                                    Stroke::new(1.0_f32, pal.soft_stroke(pal.danger)),
+                                                );
+                                            }
+                                            draw_lucide_icon(
+                                                ui.painter(),
+                                                delete_rect.center(),
+                                                lucide::TRASH_2,
+                                                17.0,
+                                                if highlighted {
+                                                    pal.danger_text
+                                                } else {
+                                                    pal.text_secondary
+                                                },
+                                            );
+                                            if delete_response
                                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                                .on_hover_text("Xóa tài khoản này khỏi thiết bị")
+                                                .on_hover_text(delete_label)
                                                 .clicked()
                                             {
                                                 delete_uin = Some(acc.uin.clone());

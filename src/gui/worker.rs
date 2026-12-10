@@ -21,12 +21,79 @@ fn same_worker_session(current: &Session, observed: &Session) -> bool {
     session_matches_active(current) && std::sync::Arc::ptr_eq(&current.jar, &observed.jar)
 }
 
+/// Persist the active session to `session.json` and its account snapshot.
+fn persist_active_session(current: &Session) {
+    if let Err(error) = current.save_to_file("session.json").and_then(|()| {
+        crate::account_manager::refresh_session_snapshot(&crate::account_manager::active_uin())
+            .map(|_| ())
+    }) {
+        crate::logger::log_error("gui::session_save", &error.to_string());
+    }
+}
+
+/// Renew the active account's `zpw_sek` with its refresh token, like Zalo PC's
+/// `RenewSession` module, so the session never reaches its server-side end while the
+/// app is used. `force` skips the once-a-day schedule. Returns true when renewed.
+pub(super) async fn renew_active_session(
+    session: &tokio::sync::Mutex<Session>,
+    force: bool,
+) -> bool {
+    let mut candidate = session.lock().await.clone();
+    if !session_matches_active(&candidate)
+        || QR_LOGIN_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return false;
+    }
+    if candidate.refresh_token.is_none()
+        || !(force || crate::login::renew_due(&candidate, crate::login::unix_now()))
+    {
+        return false;
+    }
+    let outcome = crate::login::renew_session(&mut candidate).await;
+    let mut current = session.lock().await;
+    if !same_worker_session(&current, &candidate) {
+        return false;
+    }
+    match outcome {
+        crate::login::RenewOutcome::Renewed => {
+            if let Some(sek) = candidate.zpw_sek.clone() {
+                current.set_zpw_sek(sek);
+            }
+            current.refresh_token = candidate.refresh_token.clone();
+            current.last_renew_at = candidate.last_renew_at;
+            current.clear_expired();
+            persist_active_session(&current);
+            crate::logger::log_sync("session: đã gia hạn zpw_sek bằng refresh token");
+            true
+        }
+        crate::login::RenewOutcome::Rejected(code) => {
+            // 266 = refresh token expired: Zalo PC drops it; keep the session itself.
+            current.refresh_token = candidate.refresh_token.clone();
+            persist_active_session(&current);
+            crate::logger::log_sync(&format!("session: máy chủ từ chối gia hạn (mã {code})"));
+            false
+        }
+        crate::login::RenewOutcome::Failed(error) => {
+            crate::logger::log_sync(&format!("session: gia hạn lỗi, thử lại sau: {error}"));
+            false
+        }
+        crate::login::RenewOutcome::NoToken => false,
+    }
+}
+
 async fn mark_gui_session_expired(
     session: &tokio::sync::Mutex<Session>,
     observed: &Session,
     gui_tx: &GuiTx,
     reason: &str,
 ) {
+    // Last chance before signing out: a refresh token may still buy a new `zpw_sek`.
+    if renew_active_session(session, true).await {
+        let renewed = session.lock().await.clone();
+        if renewed.session_status().await.is_valid() {
+            return;
+        }
+    }
     let mut current = session.lock().await;
     if !same_worker_session(&current, observed)
         || QR_LOGIN_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
@@ -45,6 +112,11 @@ async fn mark_gui_session_expired(
     let _ = gui_tx.send(GuiEvent::SessionExpired(reason.into()));
 }
 
+/// `SavedSessionFailed` text for a session Zalo has revoked; the GUI answers it by
+/// requesting a QR right away instead of leaving the user on a dead button.
+pub(super) const SAVED_SESSION_EXPIRED: &str =
+    "Phiên đăng nhập đã hết hạn trên Zalo. Quét mã QR để đăng nhập lại.";
+
 async fn restore_saved_session(
     mut candidate: Session,
     target_uin: &str,
@@ -60,13 +132,20 @@ async fn restore_saved_session(
     if candidate.login.as_ref().map(|login| login.uin.as_str()) != Some(target_uin) {
         return Err("Phiên đã lưu không khớp với tài khoản được chọn.".into());
     }
+    if crate::login::renew_due(&candidate, crate::login::unix_now()) {
+        let outcome = crate::login::renew_session(&mut candidate).await;
+        crate::logger::log_sync(&format!("session: gia hạn khi mở tài khoản đã lưu: {outcome:?}"));
+        if outcome == crate::login::RenewOutcome::Renewed {
+            let _ = candidate.save_to_file(&path.to_string_lossy());
+        }
+    }
     let status = tokio::time::timeout(Duration::from_secs(8), candidate.session_status())
         .await
         .unwrap_or(SessionStatus::Unreachable);
     match status {
         SessionStatus::Valid => candidate.clear_expired(),
         SessionStatus::Expired => {
-            return Err("Zalo đã từ chối phiên đã lưu. Hãy tạo mã QR để đăng nhập lại.".into());
+            return Err(SAVED_SESSION_EXPIRED.into());
         }
         SessionStatus::Unreachable => {
             return Err("Chưa kết nối được với Zalo để kiểm tra phiên đã lưu. Hãy thử lại.".into());
@@ -1323,6 +1402,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         }
                     }
                 });
+
+                // Session renewal (Zalo PC `RenewSession`): check every 30 min so a
+                // laptop waking from sleep renews before the session's server-side end.
+                {
+                    let session = session.clone();
+                    tokio::spawn(async move {
+                        let mut tick = tokio::time::interval(Duration::from_secs(30 * 60));
+                        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                        loop {
+                            tick.tick().await;
+                            renew_active_session(&session, false).await;
+                        }
+                    });
+                }
 
                 // Scheduled messages worker (#38) + optional HTTP REST API server (#35)
                 if let Ok(port_str) = std::env::var("CTDOZLITE_API_PORT") {
@@ -2895,6 +2988,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 if s.login.as_ref().is_some_and(|login| {
                                     login.uin == crate::account_manager::active_uin()
                                 }) {
+                                    if renew_active_session(&session_clone, false).await {
+                                        s = session_clone.lock().await.clone();
+                                    }
                                     match s.session_status().await {
                                         crate::session::SessionStatus::Valid => {
                                             let mut current = session_clone.lock().await;

@@ -205,6 +205,216 @@ pub(crate) fn replace_active_mention_in_text(
     Some((new_text, new_cursor_char))
 }
 
+#[derive(Clone)]
+enum ComposerMentionSuppression {
+    Accepted { at: usize, name: String },
+    Dismissed { at: usize, query: String },
+}
+
+fn composer_mention_query<'a>(
+    ctx: &egui::Context,
+    composer_id: Id,
+    draft: &str,
+    head: &'a str,
+) -> Option<(usize, &'a str)> {
+    let active = extract_active_mention_query(head);
+    let state_id = composer_id.with("mention_suppression");
+    match ctx.data(|data| data.get_temp::<ComposerMentionSuppression>(state_id)) {
+        Some(ComposerMentionSuppression::Accepted { at, ref name }) => {
+            // A completed mention can be followed by text. Suppress suggestions while
+            // the selected name is still intact, even if the caret moves inside it.
+            let remains_accepted = draft
+                .get(at..)
+                .and_then(|tail| tail.strip_prefix('@'))
+                .and_then(|tail| tail.strip_prefix(name.as_str()))
+                .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace));
+            if remains_accepted {
+                return active.filter(|(start, _)| *start != at);
+            }
+        }
+        Some(ComposerMentionSuppression::Dismissed { at, ref query })
+            if active == Some((at, query.as_str())) =>
+        {
+            return None;
+        }
+        _ => {}
+    }
+    ctx.data_mut(|data| data.remove::<ComposerMentionSuppression>(state_id));
+    active
+}
+
+fn insert_composer_mention(
+    ctx: &egui::Context,
+    composer_id: Id,
+    draft: &mut String,
+    cursor_char: Option<usize>,
+    at: usize,
+    name: String,
+) -> bool {
+    let Some((new_text, new_cursor_char)) =
+        replace_active_mention_in_text(draft, cursor_char, &name)
+    else {
+        return false;
+    };
+    *draft = new_text;
+    if let Some(mut state) = egui::TextEdit::load_state(ctx, composer_id) {
+        let cursor = egui::text::CCursor::new(new_cursor_char);
+        state
+            .cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+        state.store(ctx, composer_id);
+    }
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            composer_id.with("mention_suppression"),
+            ComposerMentionSuppression::Accepted { at, name },
+        );
+    });
+    true
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ComposerEnter {
+    None,
+    Mention,
+    Send,
+    Newline,
+}
+
+const MENTION_FOCUS_FILTER: egui::EventFilter = egui::EventFilter {
+    tab: true,
+    horizontal_arrows: true,
+    vertical_arrows: true,
+    escape: true,
+};
+
+fn composer_enter_action(
+    input: &egui::InputState,
+    has_mentions: bool,
+    command_to_send: bool,
+) -> ComposerEnter {
+    let Some((modifiers, repeat)) = input.events.iter().find_map(|event| match event {
+        egui::Event::Key {
+            key: Key::Enter,
+            pressed: true,
+            repeat,
+            modifiers,
+            ..
+        } => Some((modifiers, *repeat)),
+        _ => None,
+    }) else {
+        return ComposerEnter::None;
+    };
+    let command = modifiers.command || modifiers.ctrl;
+    let send = if command_to_send { command } else { !modifiers.shift };
+    let mentions = has_mentions && !modifiers.shift && !modifiers.alt;
+    if repeat && (mentions || send) {
+        ComposerEnter::None
+    } else if mentions {
+        ComposerEnter::Mention
+    } else if send {
+        ComposerEnter::Send
+    } else {
+        ComposerEnter::Newline
+    }
+}
+
+#[cfg(test)]
+mod composer_mention_tests {
+    use super::*;
+
+    fn enter_event(modifiers: egui::Modifiers, pressed: bool) -> egui::Event {
+        egui::Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    fn press_enter(
+        ctx: &egui::Context,
+        has_mentions: bool,
+        command_to_send: bool,
+        modifiers: egui::Modifiers,
+        release_first: bool,
+    ) -> ComposerEnter {
+        let mut events = Vec::new();
+        if release_first {
+            events.push(enter_event(modifiers, false));
+        }
+        events.push(enter_event(modifiers, true));
+        let mut action = ComposerEnter::None;
+        let _ = ctx.run(egui::RawInput { events, modifiers, ..Default::default() }, |ctx| {
+            action = ctx.input(|input| composer_enter_action(input, has_mentions, command_to_send));
+        });
+        action
+    }
+
+    #[test]
+    fn first_enter_inserts_the_mention_and_second_enter_sends() {
+        let ctx = egui::Context::default();
+        let id = Id::new("group_composer");
+        let mut draft = "@".to_owned();
+        assert_eq!(composer_mention_query(&ctx, id, &draft, &draft), Some((0, "")));
+        draft.push('h');
+        let active = composer_mention_query(&ctx, id, &draft, &draft);
+        let at = active.unwrap().0;
+        assert_eq!(
+            press_enter(&ctx, active.is_some(), false, egui::Modifiers::NONE, false),
+            ComposerEnter::Mention
+        );
+        assert!(insert_composer_mention(&ctx, id, &mut draft, Some(2), at, "Nguyễn Hoàng".into()));
+        assert_eq!(draft, "@Nguyễn Hoàng ");
+        let active = composer_mention_query(&ctx, id, &draft, &draft);
+        assert_eq!(active, None);
+        assert_eq!(
+            press_enter(&ctx, active.is_some(), false, egui::Modifiers::NONE, false),
+            ComposerEnter::None,
+            "holding the first Enter must not send the message"
+        );
+        assert_eq!(
+            press_enter(&ctx, active.is_some(), false, egui::Modifiers::NONE, true),
+            ComposerEnter::Send
+        );
+
+        draft.push_str("ơi @b");
+        assert_eq!(
+            composer_mention_query(&ctx, id, &draft, &draft),
+            Some((draft.rfind('@').unwrap(), "b"))
+        );
+        draft.replace_range(..draft.find(' ').unwrap(), "@h");
+        assert_eq!(composer_mention_query(&ctx, id, &draft, "@h"), Some((0, "h")));
+    }
+
+    #[test]
+    fn command_to_send_still_lets_plain_enter_select_a_mention() {
+        let ctx = egui::Context::default();
+        assert_eq!(
+            press_enter(&ctx, true, true, egui::Modifiers::NONE, false),
+            ComposerEnter::Mention
+        );
+        assert_eq!(
+            press_enter(&ctx, false, true, egui::Modifiers::NONE, true),
+            ComposerEnter::Newline
+        );
+        for modifiers in [
+            egui::Modifiers { ctrl: true, command: true, ..Default::default() },
+            egui::Modifiers { mac_cmd: true, command: true, ..Default::default() },
+        ] {
+            assert_eq!(
+                press_enter(&ctx, false, true, modifiers, true),
+                ComposerEnter::Send
+            );
+        }
+        assert_eq!(
+            press_enter(&ctx, true, false, egui::Modifiers::SHIFT, true),
+            ComposerEnter::Newline
+        );
+    }
+}
+
 /// Cached sidebar filter+sort result (query, filter, len, fingerprint, selected, indices, at).
 pub(crate) type ThreadListCache = Option<(String, String, usize, u64, usize, Vec<usize>, std::time::Instant)>;
 
@@ -6744,38 +6954,49 @@ impl ZaloGuiApp {
                         None => self.input_message.as_str(),
                     };
                     let active_mention_info = if self.settings.suggest_mentions {
-                        extract_active_mention_query(mention_head)
+                        composer_mention_query(ctx, composer_id, &self.input_message, mention_head)
                             .map(|(pos, q)| (pos, q.to_string()))
                     } else {
                         None
                     };
                     let mut mention_candidates: Vec<MentionCandidate> = Vec::new();
                     if let Some((_, ref query)) = active_mention_info {
-                        if &self.dismissed_mention_suggest_for != query {
-                            let q_trim = query.trim();
-                            let q_fold = crate::chat::strip_vn_for_sticker_kw(q_trim);
+                        let q_trim = query.trim();
+                        let q_fold = crate::chat::strip_vn_for_sticker_kw(q_trim);
 
-                            if is_group {
-                                if q_trim.is_empty()
-                                    || "all".contains(&q_fold)
-                                    || "tat ca".contains(&q_fold)
-                                    || "nhom".contains(&q_fold)
-                                {
-                                    mention_candidates.push(MentionCandidate {
-                                        id: "-1".to_string(),
-                                        name: "All".to_string(),
-                                        avatar: None,
-                                        role: "Nhac ca nhom (@All)".to_string(),
-                                        is_all: true,
-                                    });
-                                }
+                        if is_group {
+                            if q_trim.is_empty()
+                                || "all".contains(&q_fold)
+                                || "tat ca".contains(&q_fold)
+                                || "nhom".contains(&q_fold)
+                            {
+                                mention_candidates.push(MentionCandidate {
+                                    id: "-1".to_string(),
+                                    name: "All".to_string(),
+                                    avatar: None,
+                                    role: "Nhac ca nhom (@All)".to_string(),
+                                    is_all: true,
+                                });
+                            }
 
-                                if let Some(members) = self.group_members_map.get(&thread_id) {
-                                    for m in members {
-                                        if m.name.trim().is_empty() {
-                                            continue;
-                                        }
-                                        if q_trim.is_empty() {
+                            if let Some(members) = self.group_members_map.get(&thread_id) {
+                                for m in members {
+                                    if m.name.trim().is_empty() {
+                                        continue;
+                                    }
+                                    if q_trim.is_empty() {
+                                        mention_candidates.push(MentionCandidate {
+                                            id: m.id.clone(),
+                                            name: m.name.clone(),
+                                            avatar: m.avatar.clone(),
+                                            role: m.role.clone(),
+                                            is_all: false,
+                                        });
+                                    } else {
+                                        let m_fold = crate::chat::strip_vn_for_sticker_kw(&m.name);
+                                        if m.name.to_lowercase().contains(&q_trim.to_lowercase())
+                                            || m_fold.contains(&q_fold)
+                                        {
                                             mention_candidates.push(MentionCandidate {
                                                 id: m.id.clone(),
                                                 name: m.name.clone(),
@@ -6783,44 +7004,31 @@ impl ZaloGuiApp {
                                                 role: m.role.clone(),
                                                 is_all: false,
                                             });
-                                        } else {
-                                            let m_fold = crate::chat::strip_vn_for_sticker_kw(&m.name);
-                                            if m.name.to_lowercase().contains(&q_trim.to_lowercase())
-                                                || m_fold.contains(&q_fold)
-                                            {
-                                                mention_candidates.push(MentionCandidate {
-                                                    id: m.id.clone(),
-                                                    name: m.name.clone(),
-                                                    avatar: m.avatar.clone(),
-                                                    role: m.role.clone(),
-                                                    is_all: false,
-                                                });
-                                            }
                                         }
                                     }
-                                } else if self.fetching_group_members.insert(thread_id.clone()) {
-                                    if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(WorkerCmd::FetchGroupMembers {
-                                            group_id: thread_id.clone(),
-                                        });
-                                    }
                                 }
-                            } else {
-                                let p_name = thread_name.clone();
-                                if !p_name.is_empty() {
-                                    let p_fold = crate::chat::strip_vn_for_sticker_kw(&p_name);
-                                    if q_trim.is_empty()
-                                        || p_name.to_lowercase().contains(&q_trim.to_lowercase())
-                                        || p_fold.contains(&q_fold)
-                                    {
-                                        mention_candidates.push(MentionCandidate {
-                                            id: thread_id.clone(),
-                                            name: p_name,
-                                            avatar: thread_avatar.clone(),
-                                            role: "Ban be".to_string(),
-                                            is_all: false,
-                                        });
-                                    }
+                            } else if self.fetching_group_members.insert(thread_id.clone()) {
+                                if let Some(tx) = WORKER_TX.get() {
+                                    let _ = tx.send(WorkerCmd::FetchGroupMembers {
+                                        group_id: thread_id.clone(),
+                                    });
+                                }
+                            }
+                        } else {
+                            let p_name = thread_name.clone();
+                            if !p_name.is_empty() {
+                                let p_fold = crate::chat::strip_vn_for_sticker_kw(&p_name);
+                                if q_trim.is_empty()
+                                    || p_name.to_lowercase().contains(&q_trim.to_lowercase())
+                                    || p_fold.contains(&q_fold)
+                                {
+                                    mention_candidates.push(MentionCandidate {
+                                        id: thread_id.clone(),
+                                        name: p_name,
+                                        avatar: thread_avatar.clone(),
+                                        role: "Ban be".to_string(),
+                                        is_all: false,
+                                    });
                                 }
                             }
                         }
@@ -8382,6 +8590,7 @@ impl ZaloGuiApp {
                     }
 
                     // 4. Bottom Message Composer Bar — Zalo PC 2-row style (Toolbar strip + Full-width Input & Send)
+                    let mut mention_handled = false;
                     let composer_frame = egui::Frame::none()
                         .fill(pal.bg_sidebar)
                         .inner_margin(Margin::symmetric(14.0, 10.0))
@@ -8567,18 +8776,22 @@ impl ZaloGuiApp {
                             let is_cmd_enter_mode = self.settings.send_message_key == "cmd_enter";
                             let composer_has_focus =
                                 ui.memory(|m| m.has_focus(composer_id));
-                            let (send_via_enter, insert_newline_via_enter) = ui.input(|i| {
-                                let ent = composer_has_focus
-                                    && i.key_pressed(Key::Enter)
-                                    && !is_ime_busy;
-                                let cmd_or_ctrl = i.modifiers.command || i.modifiers.ctrl;
-                                if is_cmd_enter_mode {
-                                    (ent && cmd_or_ctrl, ent && !cmd_or_ctrl)
-                                } else {
-                                    (ent && !i.modifiers.shift, ent && i.modifiers.shift)
-                                }
-                            });
-                            if send_via_enter || insert_newline_via_enter {
+                            let handle_composer_keys = composer_has_focus && !is_ime_busy;
+                            let enter_action = if handle_composer_keys {
+                                ui.input(|i| composer_enter_action(i, !mention_candidates.is_empty(), is_cmd_enter_mode))
+                            } else {
+                                ComposerEnter::None
+                            };
+                            let mention_key = if handle_composer_keys && !mention_candidates.is_empty() {
+                                ui.input(|i| {
+                                    [Key::ArrowUp, Key::ArrowDown, Key::Escape, Key::Tab]
+                                        .into_iter()
+                                        .find(|key| i.key_pressed(*key))
+                                })
+                            } else {
+                                None
+                            };
+                            if handle_composer_keys && (mention_key.is_some() || ui.input(|i| i.key_pressed(Key::Enter))) {
                                 ui.input_mut(|i| {
                                     i.events.retain(|ev| {
                                         !matches!(
@@ -8592,6 +8805,10 @@ impl ZaloGuiApp {
                                             ev,
                                             egui::Event::Text(t)
                                                 if t == "\n" || t == "\r" || t == "\r\n"
+                                        ) && !matches!(
+                                            ev,
+                                            egui::Event::Key { key, pressed: true, .. }
+                                                if Some(*key) == mention_key
                                         )
                                     });
                                 });
@@ -9091,7 +9308,7 @@ impl ZaloGuiApp {
                                     if is_ime_busy && response.lost_focus() {
                                         response.request_focus();
                                     }
-                                    if insert_newline_via_enter
+                                    if enter_action == ComposerEnter::Newline
                                         && (response.has_focus() || response.lost_focus())
                                     {
                                         if let Some(mut st) =
@@ -9157,20 +9374,22 @@ impl ZaloGuiApp {
                                         if self.composer_mention_selected >= len {
                                             self.composer_mention_selected = 0;
                                         }
-                                        if ui.input(|i| i.key_pressed(Key::ArrowUp)) {
+                                        if mention_key == Some(Key::ArrowUp) {
                                             self.composer_mention_selected =
                                                 (self.composer_mention_selected + len - 1) % len;
-                                        } else if ui.input(|i| i.key_pressed(Key::ArrowDown)) {
+                                        } else if mention_key == Some(Key::ArrowDown) {
                                             self.composer_mention_selected =
                                                 (self.composer_mention_selected + 1) % len;
-                                        } else if ui.input(|i| i.key_pressed(Key::Escape)) {
-                                            if let Some((_, ref q)) = active_mention_info {
-                                                self.dismissed_mention_suggest_for = q.clone();
+                                        } else if mention_key == Some(Key::Escape) {
+                                            if let Some((at, ref query)) = active_mention_info {
+                                                ctx.data_mut(|data| data.insert_temp(
+                                                    composer_id.with("mention_suppression"),
+                                                    ComposerMentionSuppression::Dismissed { at, query: query.clone() },
+                                                ));
+                                                mention_handled = true;
                                             }
-                                        } else if ui.input(|i| i.key_pressed(Key::Tab))
-                                            || (send_via_enter
-                                                && !is_ime_busy
-                                                && (response.has_focus() || response.lost_focus()))
+                                        } else if mention_key == Some(Key::Tab)
+                                            || enter_action == ComposerEnter::Mention
                                         {
                                             if let Some(cand) =
                                                 mention_candidates.get(self.composer_mention_selected)
@@ -9197,28 +9416,18 @@ impl ZaloGuiApp {
                                         self.composer_sticker_selected = None;
                                     }
 
-                                    if let Some(ref m_name) = chosen_mention {
-                                        if let Some((new_text, new_cursor_char)) =
-                                            replace_active_mention_in_text(
-                                                &self.input_message,
-                                                composer_cursor_char,
-                                                m_name,
-                                            )
-                                        {
-                                            self.input_message = new_text;
-                                            if let Some(mut st) =
-                                                egui::TextEdit::load_state(ui.ctx(), composer_id)
-                                            {
-                                                let cc = egui::text::CCursor::new(new_cursor_char);
-                                                st.cursor.set_char_range(Some(
-                                                    egui::text::CCursorRange::one(cc),
-                                                ));
-                                                st.store(ui.ctx(), composer_id);
-                                            }
+                                    if let (Some(name), Some((at, _))) = (chosen_mention, &active_mention_info) {
+                                        if insert_composer_mention(ctx, composer_id, &mut self.input_message, composer_cursor_char, *at, name) {
                                             self.composer_mention_selected = 0;
-                                            self.dismissed_mention_suggest_for.clear();
+                                            mention_handled = true;
                                             response.request_focus();
+                                            ctx.request_repaint();
                                         }
+                                    }
+                                    if !mention_handled && !mention_candidates.is_empty() && !is_ime_busy {
+                                        ui.memory_mut(|memory| {
+                                            memory.set_focus_lock_filter(composer_id, MENTION_FOCUS_FILTER);
+                                        });
                                     }
 
                                     let is_ime_busy = self.ime_is_cjk && (self.ime_active || self.ime_just_committed);
@@ -9226,10 +9435,9 @@ impl ZaloGuiApp {
                                         response.request_focus();
                                     }
 
-                                    let enter_pressed = chosen_mention.is_none()
-                                        && (response.lost_focus()
+                                    let enter_pressed = (response.lost_focus()
                                             || response.has_focus())
-                                        && send_via_enter
+                                        && enter_action == ComposerEnter::Send
                                         && !is_ime_busy;
                                     if enter_pressed {
                                         if let Some(sel) = self.composer_sticker_selected {
@@ -9349,7 +9557,7 @@ impl ZaloGuiApp {
                         ctx.request_discard("Reflow chat after measuring the composer");
                     }
                     let mut click_chosen_mention = None;
-                    if !mention_candidates.is_empty() {
+                    if !mention_candidates.is_empty() && !mention_handled {
                         if let Some(chosen) = self.render_mention_suggestion_popover(
                             ctx,
                             composer_frame.response.rect,
@@ -9382,27 +9590,11 @@ impl ZaloGuiApp {
                             );
                         }
                     }
-                    if let Some(mention_name) = click_chosen_mention {
-                        if let Some((new_text, new_cursor_char)) =
-                            replace_active_mention_in_text(
-                                &self.input_message,
-                                composer_cursor_char,
-                                &mention_name,
-                            )
-                        {
-                            self.input_message = new_text;
-                            if let Some(mut st) =
-                                egui::TextEdit::load_state(ui.ctx(), composer_id)
-                            {
-                                let cc = egui::text::CCursor::new(new_cursor_char);
-                                st.cursor.set_char_range(Some(
-                                    egui::text::CCursorRange::one(cc),
-                                ));
-                                st.store(ui.ctx(), composer_id);
-                            }
+                    if let (Some(name), Some((at, _))) = (click_chosen_mention, &active_mention_info) {
+                        if insert_composer_mention(ctx, composer_id, &mut self.input_message, composer_cursor_char, *at, name) {
                             self.composer_mention_selected = 0;
-                            self.dismissed_mention_suggest_for.clear();
                             self.composer_focus_pending = true;
+                            ctx.request_repaint();
                         }
                     }
                     }

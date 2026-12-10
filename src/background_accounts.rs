@@ -171,7 +171,7 @@ async fn listen(account: AccountProfile, sink: ActivitySink) {
         let uin = uin.clone();
         tokio::task::spawn_blocking(move || load_account(&uin)).await
     };
-    let (session, mut known) = match loaded {
+    let (mut session, mut known) = match loaded {
         Ok(Ok(pair)) => pair,
         _ => {
             // Finishing immediately would make the supervisor retry every tick.
@@ -183,6 +183,17 @@ async fn listen(account: AccountProfile, sink: ActivitySink) {
     if session.login.is_none() || !has_cookie {
         tokio::time::sleep(Duration::from_secs(START_RETRY_SECS)).await;
         return;
+    }
+
+    // Background accounts age like the active one: renew their `zpw_sek` on the same
+    // daily schedule so switching back later does not land on a QR screen.
+    if crate::login::renew_due(&session, crate::login::unix_now())
+        && crate::login::renew_session(&mut session).await == crate::login::RenewOutcome::Renewed
+    {
+        let snapshot = account_manager::session_snapshot_path(&uin);
+        if snapshot.exists() && account_manager::active_uin() != uin {
+            let _ = session.save_to_file(&snapshot.to_string_lossy());
+        }
     }
 
     let started_ms = crate::clock::normalize_ts_ms(crate::login::unix_now());

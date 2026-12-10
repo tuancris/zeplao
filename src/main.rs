@@ -520,6 +520,14 @@ fn main() -> Result<()> {
         );
         session_restored = false;
     } else if session_restored && !offline_mode {
+        if login::renew_due(&s, login::unix_now())
+            && login::renew_session(&mut s).await == login::RenewOutcome::Renewed
+        {
+            println!("✓ Đã gia hạn phiên đăng nhập bằng refresh token");
+            if let Err(e) = s.save_to_file("session.json") {
+                eprintln!("! Không lưu được session.json: {e}");
+            }
+        }
         match s.session_status().await {
             session::SessionStatus::Valid => server_ok = true,
             session::SessionStatus::Expired => {

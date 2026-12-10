@@ -352,7 +352,8 @@ pub async fn login_via_qr(s: &mut Session, language: &str) -> Result<Value> {
 }
 
 pub fn extract_zpw_sek(v: &Value) -> Option<String> {
-    for key in ["zpw_sek", "zpw_kt", "zpw_wpsk", "token", "session_key"] {
+    // `zpw_kt` is the refresh token (see `login::renew_session`), never a `zpw_sek`.
+    for key in ["zpw_sek", "zpw_wpsk", "token", "session_key"] {
         if let Some(s) = v.get(key).and_then(Value::as_str) {
             if !s.is_empty() && s != "EXPIRED" {
                 return Some(s.to_string());

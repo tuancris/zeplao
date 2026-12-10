@@ -2057,7 +2057,6 @@ pub struct ZaloGuiApp {
     last_composer_edit_at: std::time::Instant,
     composer_sticker_selected: Option<usize>,
     composer_mention_selected: usize,
-    dismissed_mention_suggest_for: String,
     composer_focus_pending: bool,
     /// Composer attachment queue (paste, drop, pickers, screenshots), capped at
     /// [`attachments::MAX_PENDING_ATTACHMENTS`].
@@ -2542,7 +2541,6 @@ impl ZaloGuiApp {
             last_composer_edit_at: std::time::Instant::now(),
             composer_sticker_selected: None,
             composer_mention_selected: 0,
-            dismissed_mention_suggest_for: String::new(),
             composer_focus_pending: false,
             pending_attachments: Vec::new(),
             unread_counts: initial_unread,
@@ -4120,7 +4118,12 @@ impl ZaloGuiApp {
                     self.login_in_progress = false;
                     self.status_msg = error.clone();
                     if !self.is_logged_in {
-                        self.qr_status = error;
+                        self.qr_status = error.clone();
+                    }
+                    // Zalo revoked the saved session: nothing but a QR can bring it back,
+                    // so ask for one now instead of leaving a button that cannot work.
+                    if error == worker::SAVED_SESSION_EXPIRED && !self.is_logged_in {
+                        self.request_qr_after_expiry();
                     }
                 }
                 GuiEvent::LoginFailed(err) => {
@@ -4590,9 +4593,10 @@ impl ZaloGuiApp {
                     self.is_logged_in = false;
                     self.login_in_progress = false;
                     self.qr_texture = None;
-                    self.qr_status = format!("{reason}. Chọn Tạo mã QR để đăng nhập lại.");
+                    self.qr_status = format!("{reason}. Quét mã QR để đăng nhập lại.");
                     self.status_msg = reason;
                     self.refresh_saved_credentials_cache();
+                    self.request_qr_after_expiry();
                 }
                 GuiEvent::SessionUnreachable(reason) => {
                     // Only the network failed: stay logged in, keep the thread list, and
@@ -8159,6 +8163,16 @@ impl ZaloGuiApp {
         self.has_saved_credentials_cached = self.is_logged_in
             || !self.account_menu_accounts.is_empty()
             || crate::account_manager::has_any_saved_credentials();
+    }
+
+    /// Request one QR after Zalo revoked the session (a single request per event, so
+    /// it never trips Zalo's QR rate limit).
+    fn request_qr_after_expiry(&mut self) {
+        self.login_tab = LoginTab::QrCode;
+        self.login_in_progress = true;
+        if let Some(tx) = WORKER_TX.get() {
+            let _ = tx.send(WorkerCmd::RequestQr);
+        }
     }
 
     /// Switch the UI to another saved account without scanning a QR code again.

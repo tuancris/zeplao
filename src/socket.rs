@@ -583,7 +583,14 @@ fn spawn_with_role(sess: Session, role: SocketRole) -> mpsc::UnboundedReceiver<W
             std::collections::HashMap::new();
         loop {
             match run_once(&sess, &tx, endpoint_idx, role, &mut queue_cursors).await {
-                Ok(reason) => trace(format!("closed: {reason}")),
+                Ok(reason) => {
+                    // Server close frames carry the code Zalo uses when the session is
+                    // signed in elsewhere or revoked; keep them in the log for diagnosis.
+                    if reason.starts_with("close") {
+                        crate::logger::log_sync(&format!("ws {role:?} đóng: {reason}"));
+                    }
+                    trace(format!("closed: {reason}"))
+                }
                 Err(e) => trace(format!("error: {e:#}")),
             }
             if tx.is_closed() {

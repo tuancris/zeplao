@@ -3,6 +3,21 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.21] - 2026-12-09
+
+### Fixed
+
+- Stay signed in across days. ZepLao now keeps the refresh token (`zpw_kt`) that Zalo returns at login and renews `zpw_sek` through `/api/exta/rnw` like Zalo PC: at startup, every 30 minutes while running, and when a background account starts listening. Before, only `zpw_sek` was saved, so the session died on the server after one to two days and the next start showed the QR screen.
+- When Zalo has revoked a saved session, "Đăng nhập" on the saved-account screen requests a QR code right away instead of showing an error.
+- Log WebSocket close frames so a session signed out from another device can be diagnosed.
+
+## [1.1.19] - 2026-12-07
+
+### Fixed
+
+- Close the mention picker after inserting a group member so the next Enter sends the message in the default keyboard mode.
+- Use a consistent trash icon for removing a saved account on the sign-in screen.
+
 ## [1.1.18] - 2026-12-07
 
 ### Fixed

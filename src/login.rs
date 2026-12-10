@@ -306,6 +306,7 @@ pub fn apply_login_config(s: &mut Session, cfg: &Value) {
         }
     }
     if !new_name.is_empty() { current.display_name = new_name.to_string(); }
+    capture_renew_credentials(s, cfg);
     if !new_send2me_id.is_empty() { current.send2me_id = new_send2me_id.to_string(); }
 
     s.login = Some(current);
@@ -344,9 +345,191 @@ fn as_str(v: &Value) -> Option<String> {
     }
 }
 
+/// Zalo PC renews `zpw_sek` at most once a day (`LAST_TIME_RENEW_SESSION`); 20 h keeps a
+/// "same time tomorrow" start inside the window.
+pub const RENEW_INTERVAL_SECS: i64 = 20 * 3600;
+/// Renew early when the server-reported end is closer than this.
+pub const RENEW_BEFORE_END_SECS: i64 = 36 * 3600;
+/// Server code for an expired/unknown refresh token (Zalo PC clears it from its DB).
+pub const RENEW_TOKEN_EXPIRED: i64 = 266;
+
+/// Store `zpw_kt` (refresh token) and `settings.authen.end_ts` from a login or
+/// `getLoginInfo` payload. Zalo PC saves `zpw_kt` right after login and trades it for a
+/// fresh `zpw_sek` through `/api/exta/rnw`; without it the session dies with its cookie.
+pub fn capture_renew_credentials(s: &mut Session, cfg: &Value) {
+    let kt = cfg
+        .get("zpw_kt")
+        .or_else(|| cfg.get("account").and_then(|a| a.get("zpw_kt")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if let Some(kt) = kt {
+        if s.refresh_token.as_deref() != Some(kt) {
+            s.refresh_token = Some(kt.to_owned());
+            s.last_renew_at = Some(unix_now());
+            crate::logger::log_sync("session: đã lưu refresh token (zpw_kt) từ lần đăng nhập");
+        }
+    }
+    let end = ["settings", "setttings"]
+        .iter()
+        .find_map(|k| cfg.get(*k).and_then(|st| st.get("authen")).and_then(|a| a.get("end_ts")))
+        .and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+    if let Some(end) = end.filter(|e| *e > 0) {
+        let secs = if end > 100_000_000_000 { end / 1000 } else { end };
+        if s.session_end_ts != Some(secs) {
+            s.session_end_ts = Some(secs);
+            crate::logger::log_sync(&format!(
+                "session: máy chủ báo phiên hết hạn lúc {secs} (còn {}h)",
+                (secs - unix_now()) / 3600
+            ));
+        }
+    }
+}
+
+/// True when the session should be renewed now: a refresh token is known and either a
+/// day has passed since the last renewal or the server-reported end is near.
+pub fn renew_due(s: &Session, now: i64) -> bool {
+    if s.refresh_token.as_deref().is_none_or(str::is_empty) {
+        return false;
+    }
+    let since = s.last_renew_at.map_or(i64::MAX, |t| now - t);
+    let near_end = s
+        .session_end_ts
+        .is_some_and(|end| end - now < RENEW_BEFORE_END_SECS);
+    // Never more than once an hour, even when the end is near.
+    since >= RENEW_INTERVAL_SECS || (near_end && since >= 3600)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RenewOutcome {
+    /// New `zpw_sek` and refresh token are in the session; persist it.
+    Renewed,
+    /// No refresh token stored (session from an older build).
+    NoToken,
+    /// The server refused the refresh token or the current `zpw_sek`.
+    Rejected(i64),
+    /// Network or unexpected response: keep everything and retry later.
+    Failed(String),
+}
+
+/// `POST {aext}/api/exta/rnw` — Zalo PC's `renewSession(token)`.
+///
+/// Body is `params=encodeAES({token, imei, computer_name})`; the answer decrypts to
+/// `{zpw_sek, token}`. The server still requires a live `zpw_sek` cookie, so this must
+/// run *before* the session expires.
+pub async fn renew_session(s: &mut Session) -> RenewOutcome {
+    let Some(token) = s.refresh_token.clone().filter(|t| !t.is_empty()) else {
+        return RenewOutcome::NoToken;
+    };
+    let body = json!({
+        "token": token,
+        "imei": s.imei,
+        "computer_name": s.computer_name,
+    });
+    let enc = match s.encoded_params(&body) {
+        Ok(enc) => enc,
+        Err(e) => return RenewOutcome::Failed(e.to_string()),
+    };
+    let url = format!("{}/api/exta/rnw?{}", s.domains.authen_extra(), s.common_params());
+    let resp = match s.post_form(&url, format!("params={enc}")).await {
+        Ok(v) => v,
+        Err(e) => {
+            return match e.downcast_ref::<crate::session::SessionError>() {
+                Some(se) => RenewOutcome::Rejected(se.code),
+                None => RenewOutcome::Failed(e.to_string()),
+            };
+        }
+    };
+    let dec = s.maybe_decrypt(resp, s.session_key_bytes()).await;
+    let code = dec.get("error_code").and_then(Value::as_i64).unwrap_or(0);
+    if code != 0 {
+        if code == RENEW_TOKEN_EXPIRED {
+            s.refresh_token = None;
+        }
+        return RenewOutcome::Rejected(code);
+    }
+    let data = dec.get("data").unwrap_or(&dec);
+    let sek = data.get("zpw_sek").and_then(Value::as_str).unwrap_or_default();
+    let new_token = data.get("token").and_then(Value::as_str).unwrap_or_default();
+    if sek.is_empty() || new_token.is_empty() {
+        return RenewOutcome::Failed("phản hồi gia hạn thiếu zpw_sek/token".into());
+    }
+    s.set_zpw_sek(sek.to_owned());
+    s.refresh_token = Some(new_token.to_owned());
+    s.last_renew_at = Some(unix_now());
+    s.clear_expired();
+    RenewOutcome::Renewed
+}
+
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod renew_tests {
+    use super::*;
+
+    fn session() -> Session {
+        Session::new(false, false, false).expect("session")
+    }
+
+    #[test]
+    fn login_payload_keeps_refresh_token_and_end_ts() {
+        let mut s = session();
+        let cfg = json!({
+            "uid": "123",
+            "zpw_sek": "sek-1",
+            "zpw_kt": "kt-1",
+            "settings": {"authen": {"end_ts": 1_900_000_000_000_i64}},
+        });
+        apply_login_config(&mut s, &cfg);
+        assert_eq!(s.refresh_token.as_deref(), Some("kt-1"));
+        assert_eq!(s.effective_zpw_sek().as_deref(), Some("sek-1"));
+        assert_eq!(s.session_end_ts, Some(1_900_000_000));
+        assert!(s.last_renew_at.is_some());
+    }
+
+    #[test]
+    fn zpw_kt_is_never_taken_for_zpw_sek() {
+        let resp = json!({"data": {"zpw_kt": "refresh-only"}});
+        assert_eq!(crate::qr::extract_zpw_sek(&resp), None);
+    }
+
+    #[test]
+    fn renew_schedule_follows_interval_and_end() {
+        let now = 2_000_000_000;
+        let mut s = session();
+        assert!(!renew_due(&s, now), "no token, nothing to renew");
+        s.refresh_token = Some("kt".into());
+        s.last_renew_at = Some(now - 3600 * 2);
+        assert!(!renew_due(&s, now));
+        s.last_renew_at = Some(now - RENEW_INTERVAL_SECS);
+        assert!(renew_due(&s, now));
+        s.last_renew_at = Some(now - 3600 * 2);
+        s.session_end_ts = Some(now + 3600 * 10);
+        assert!(renew_due(&s, now), "end is near");
+        s.last_renew_at = Some(now - 60);
+        assert!(!renew_due(&s, now), "at most once an hour");
+    }
+
+    #[test]
+    fn refresh_token_survives_save_and_load() {
+        let dir = std::env::temp_dir().join(format!("zeplao-renew-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("session.json");
+        let mut s = session();
+        s.secret_key = Some(vec![1; 32]);
+        apply_login_config(&mut s, &json!({"uid": "9", "zpw_sek": "sek", "zpw_kt": "kt"}));
+        s.save_to_file(&path.to_string_lossy()).unwrap();
+        let mut loaded = session();
+        loaded.load_from_file(&path.to_string_lossy()).unwrap();
+        assert_eq!(loaded.refresh_token.as_deref(), Some("kt"));
+        assert_eq!(loaded.last_renew_at, s.last_renew_at);
+        loaded.logout();
+        assert!(loaded.refresh_token.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
