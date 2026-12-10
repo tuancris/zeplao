@@ -3,6 +3,13 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.22] - 2026-12-10
+
+### Fixed
+
+- Refresh posting permissions when opening a group and while viewing it on Windows and macOS. The message composer follows the latest group settings after an owner unlocks or locks posting.
+- Include the saved-session renewal, mention picker, and sign-in screen fixes from local builds 1.1.19 through 1.1.21.
+
 ## [1.1.21] - 2026-12-09
 
 ### Fixed

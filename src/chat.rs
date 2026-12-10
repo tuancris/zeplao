@@ -6890,6 +6890,13 @@ pub async fn get_group_history_raw(s: &Session, grid: &str, count: u32) -> Resul
     Ok(resp)
 }
 
+fn group_profile_id(id: &str) -> &str {
+    id.trim_start_matches("group_")
+        .trim_start_matches('g')
+        .trim_start_matches('G')
+        .trim()
+}
+
 /// Fetch group metadata (`name`, `avt`/`fullAvt`, `totalMember`, `removedsGroup`) from
 /// `POST /api/group/getmg-v2` by sending `gridVerMap: {"<grid>": 0}` so the server always
 /// returns `gridInfoMap` instead of putting groups into `unchangedsGroup`.
@@ -6905,11 +6912,7 @@ pub async fn fetch_group_profiles(
     }
     let mut gv_zero = serde_json::Map::new();
     for gid in group_ids {
-        let clean = gid
-            .trim_start_matches("group_")
-            .trim_start_matches('g')
-            .trim_start_matches('G')
-            .trim();
+        let clean = group_profile_id(gid);
         if !clean.is_empty() {
             gv_zero.insert(clean.to_string(), json!(0));
         }
@@ -7063,16 +7066,62 @@ fn format_multi_group_avatar(
 }
 
 fn group_posting_restricted(info: &Value, uid: &str) -> Option<bool> {
-    let locked = info.pointer("/setting/lockSendMsg")?.as_i64()? != 0;
+    let locked = match info.pointer("/setting/lockSendMsg")? {
+        Value::Bool(locked) => *locked,
+        Value::Number(locked) => locked.as_i64()? != 0,
+        Value::String(locked) => locked.parse::<i64>().ok()? != 0,
+        _ => return None,
+    };
     if !locked {
         return Some(false);
     }
-    let creator = info.get("creatorId")?.as_str()?;
-    let admins = info.get("adminIds")?.as_array()?;
     if uid.is_empty() {
         return None;
     }
-    Some(creator != uid && !admins.iter().any(|admin| admin.as_str() == Some(uid)))
+
+    let matches_uid = |id: &Value| {
+        id.as_str() == Some(uid) || id.as_u64().is_some_and(|id| id.to_string() == uid)
+    };
+    let creator = info.get("creatorId");
+    let admins = info.get("adminIds").and_then(Value::as_array);
+    if creator.is_some_and(matches_uid)
+        || admins.is_some_and(|ids| ids.iter().any(matches_uid))
+    {
+        return Some(false);
+    }
+    creator?;
+    admins?;
+    Some(true)
+}
+
+pub(crate) async fn fetch_group_posting_restriction(
+    s: &Session,
+    group_id: &str,
+) -> Result<Option<bool>> {
+    let Some(login) = &s.login else {
+        return Ok(None);
+    };
+    let ids = [group_profile_id(group_id).to_owned()];
+    let (profiles, _) = fetch_group_profiles(s, &ids).await?;
+    Ok(profiles
+        .get(&ids[0])
+        .and_then(|info| group_posting_restricted(info, &login.uin)))
+}
+
+#[cfg(test)]
+#[test]
+fn group_posting_restriction_tracks_lock_and_roles() {
+    let mut info = json!({"setting": {"lockSendMsg": 1}, "creatorId": 10, "adminIds": ["20", 30]});
+    assert_eq!(group_posting_restricted(&info, "40"), Some(true));
+    for admin in ["10", "20", "30"] {
+        assert_eq!(group_posting_restricted(&info, admin), Some(false));
+    }
+
+    for unlocked in [json!(0), json!(false), json!("0")] {
+        info["setting"]["lockSendMsg"] = unlocked;
+        assert_eq!(group_posting_restricted(&info, "40"), Some(false));
+    }
+    assert_eq!(group_posting_restricted(&json!({}), "40"), None);
 }
 
 /// `GET /api/group/getlg/v4` (cmd 12027) — list of all groups user belongs to.

@@ -5747,6 +5747,12 @@ impl ZaloGuiApp {
             }
         }
 
+        let posting_group = thread_meta
+            .as_ref()
+            .filter(|(_, _, _, is_group, _, _)| *is_group && !selected_is_hidden_locked)
+            .map(|(thread_id, ..)| thread_id.as_str());
+        let group_posting_restricted = self.refresh_group_posting_restriction(ctx, posting_group);
+
         // 4. CENTRAL CHAT AREA (Clean Header, Messages Stream, Icon Toolbar)
         egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(pal.bg_chat_canvas))
@@ -6933,8 +6939,13 @@ impl ZaloGuiApp {
                             });
                     }
 
-                    let posting_restricted = self.threads.get(self.selected_thread_index)
-                        .is_some_and(|thread| thread.is_group && thread.presentation.posting_restricted == Some(true));
+                    let posting_restricted = is_group && group_posting_restricted
+                        .or_else(|| {
+                            self.threads
+                                .get(self.selected_thread_index)?
+                                .presentation.posting_restricted
+                        })
+                        .unwrap_or(false);
 
                     let composer_id = Id::new(("chat_composer_input", &thread_id));
                     let composer_cursor_char =
@@ -9853,6 +9864,47 @@ impl ZaloGuiApp {
         }
     }
     /// Tab Scripts trong drawer hội thoại: list script + editor + panel log/output.
+    fn refresh_group_posting_restriction(
+        &mut self,
+        ctx: &egui::Context,
+        group_id: Option<&str>,
+    ) -> Option<bool> {
+        const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+
+        self.group_posting_refresh = self.group_posting_refresh.take().filter(|refresh| {
+            Some(refresh.group_id.as_str()) == group_id && refresh.account_id == self.user_uin
+        });
+        let focused = ctx.input(|i| i.focused && !i.viewport().minimized.unwrap_or(false));
+        if let (Some(group_id), Some(tx), true) = (group_id, WORKER_TX.get(), focused) {
+            if !self.user_uin.is_empty() {
+                let now = std::time::Instant::now();
+                let wait = self.group_posting_refresh.as_ref().map_or(Duration::ZERO, |refresh| {
+                    REFRESH_INTERVAL.saturating_sub(now.duration_since(refresh.requested_at))
+                });
+                if wait.is_zero() {
+                    let account_id = self.user_uin.clone();
+                    let group_id = group_id.to_owned();
+                    let _ = tx.send(WorkerCmd::FetchGroupPostingRestriction {
+                        account_id: account_id.clone(),
+                        group_id: group_id.clone(),
+                        requested_at: now,
+                    });
+                    let refresh = self.group_posting_refresh.get_or_insert(GroupPostingRefresh {
+                        account_id,
+                        group_id,
+                        requested_at: now,
+                        restricted: None,
+                    });
+                    refresh.requested_at = now;
+                    ctx.request_repaint_after(REFRESH_INTERVAL);
+                } else {
+                    ctx.request_repaint_after(wait);
+                }
+            }
+        }
+        self.group_posting_refresh.as_ref()?.restricted
+    }
+
     fn render_script_tab(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, thread_id: &str) {
         let tid = thread_id.to_string();
         ui.horizontal(|ui| {

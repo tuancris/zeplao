@@ -787,6 +787,11 @@ pub enum WorkerCmd {
     FetchSocialProfile {
         target_uid: String,
     },
+    FetchGroupPostingRestriction {
+        account_id: String,
+        group_id: String,
+        requested_at: std::time::Instant,
+    },
     FetchGroupMembers {
         group_id: String,
     },
@@ -5462,6 +5467,29 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let _ = gui_tx_clone.send(GuiEvent::SocialProfileLoaded(res));
                                 ctx_clone.request_repaint();
                             });
+                        }
+                        WorkerCmd::FetchGroupPostingRestriction {
+                            account_id,
+                            group_id,
+                            requested_at,
+                        } => {
+                            let s = session.lock().await.clone();
+                            if s.login.as_ref().is_some_and(|login| login.uin == account_id) {
+                                let gui_tx = gui_tx.clone();
+                                tokio::spawn(async move {
+                                    let result = tokio::time::timeout(
+                                        Duration::from_secs(8),
+                                        crate::chat::fetch_group_posting_restriction(&s, &group_id),
+                                    )
+                                    .await;
+                                    if let Ok(Ok(Some(restricted))) = result {
+                                        let _ = gui_tx.send(GuiEvent::GroupPostingRestrictionLoaded {
+                                            requested_at,
+                                            restricted,
+                                        });
+                                    }
+                                });
+                            }
                         }
                         WorkerCmd::FetchGroupMembers { group_id } => {
                             let session_clone = session.clone();

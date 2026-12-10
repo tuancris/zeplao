@@ -809,6 +809,10 @@ pub enum GuiEvent {
         /// Generation lúc request được gửi; stale completion bị bỏ qua.
         generation: u64,
     },
+    GroupPostingRestrictionLoaded {
+        requested_at: std::time::Instant,
+        restricted: bool,
+    },
     GroupMembersLoaded {
         group_id: String,
         members: Vec<crate::chat::SidebarMember>,
@@ -1933,6 +1937,13 @@ pub(super) struct MentionProfileSheet {
     pub is_group_context: bool,
 }
 
+struct GroupPostingRefresh {
+    account_id: String,
+    group_id: String,
+    requested_at: std::time::Instant,
+    restricted: Option<bool>,
+}
+
 pub struct ZaloGuiApp {
     dark_mode: bool,
     theme_dirty: bool,
@@ -2076,6 +2087,7 @@ pub struct ZaloGuiApp {
     dismissed_link_preview_for: String,
     friend_status_map: HashMap<String, crate::chat::FriendshipStatus>,
     checking_friend_status: HashSet<String>,
+    group_posting_refresh: Option<GroupPostingRefresh>,
     group_members_map: HashMap<String, Vec<crate::chat::SidebarMember>>,
     fetching_group_members: HashSet<String>,
     group_member_search: String,
@@ -2554,6 +2566,7 @@ impl ZaloGuiApp {
             dismissed_link_preview_for: String::new(),
             friend_status_map: HashMap::new(),
             checking_friend_status: HashSet::new(),
+            group_posting_refresh: None,
             group_members_map: HashMap::new(),
             fetching_group_members: HashSet::new(),
             group_member_search: String::new(),
@@ -5533,6 +5546,26 @@ impl ZaloGuiApp {
                         }
                     }
                 }
+                GuiEvent::GroupPostingRestrictionLoaded {
+                    requested_at,
+                    restricted,
+                } => {
+                    if let Some(refresh) = self.group_posting_refresh.as_mut().filter(|refresh| {
+                        self.is_logged_in
+                            && refresh.account_id == self.user_uin
+                            && refresh.requested_at == requested_at
+                    }) {
+                        refresh.restricted = Some(restricted);
+                        if let Some(thread) = self.threads.iter_mut().find(|thread| {
+                            thread.is_group && thread.id == refresh.group_id
+                        }) {
+                            if thread.presentation.posting_restricted != Some(restricted) {
+                                thread.presentation.posting_restricted = Some(restricted);
+                                self.persist_threads_async();
+                            }
+                        }
+                    }
+                }
                 GuiEvent::GroupMembersLoaded { group_id, members } => {
                     self.fetching_group_members.remove(&group_id);
                     for m in &members {
@@ -6961,6 +6994,9 @@ impl ZaloGuiApp {
                 });
         }
 
+        if self.app_locked || !self.is_logged_in {
+            self.group_posting_refresh = None;
+        }
         if self.app_locked {
             self.render_lock_screen(ctx, &pal);
             if self.incoming_popup.is_some() && self.settings.enable_notifications {
