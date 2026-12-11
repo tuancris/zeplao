@@ -3024,6 +3024,40 @@ pub async fn send_attachment_ext(
 /// # Errors
 /// Returns an error when not logged in, the file is unreadable or empty, or every upload
 /// and send path fails.
+// File extensions rejected by Zalo PC before upload.
+pub(crate) fn unsupported_attachment_extension(path: &std::path::Path) -> Option<&str> {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .filter(|ext| ["exe", "cmd", "bat", "com", "lnk", "vbs"]
+            .iter()
+            .any(|blocked| ext.eq_ignore_ascii_case(blocked)))
+}
+
+#[test]
+fn attachment_checks_reject_blocked_extensions_and_failed_sends() {
+    use std::path::Path;
+
+    assert_eq!(unsupported_attachment_extension(Path::new("client.ExE")), Some("ExE"));
+    assert!(unsupported_attachment_extension(Path::new("client.exe.zip")).is_none());
+    assert!(check_file_send_response(&json!({"error_code": 0})).is_ok());
+    assert!(check_file_send_response(&json!({"data": {}})).is_err());
+    let error = check_file_send_response(&json!({
+        "error_code": "204", "error_message": "File extension not allowed"
+    })).unwrap_err();
+    assert_eq!(error.downcast_ref::<crate::session::SessionError>().unwrap().code, 204);
+}
+
+fn check_file_send_response(response: &Value) -> Result<()> {
+    match pick_str(response, &["error_code"]).and_then(|code| code.parse::<i64>().ok()) {
+        Some(0) => Ok(()),
+        Some(code) => Err(crate::session::SessionError::new(
+            code,
+            pick_str(response, &["error_message"]).unwrap_or_else(|| "Zalo từ chối tệp".into()),
+        ).into()),
+        None => anyhow::bail!("Zalo không trả về trạng thái gửi tệp"),
+    }
+}
+
 pub async fn send_attachment_in_layout(
     s: &Session,
     to_id: &str,
@@ -3035,6 +3069,9 @@ pub async fn send_attachment_in_layout(
 ) -> Result<(Value, ChatMessage)> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
+    }
+    if let Some(ext) = unsupported_attachment_extension(file_path) {
+        anyhow::bail!("Zalo không hỗ trợ gửi trực tiếp tệp .{ext}");
     }
     let file_bytes = std::fs::read(file_path)?;
     if file_bytes.is_empty() {
@@ -3508,24 +3545,7 @@ pub async fn send_attachment_in_layout(
         json!({ "error_code": -1, "error_message": "Không nhận được fileId từ máy chủ Zalo" })
     };
 
-    if send_resp
-        .get("error_code")
-        .and_then(Value::as_i64)
-        .unwrap_or(-1)
-        != 0
-    {
-        eprintln!("[send_attachment] asyncfile/msg failed: {send_resp:?}");
-    }
-
-    if let Some(code) = send_resp.get("error_code").and_then(Value::as_i64) {
-        if code != 0 {
-            let msg = send_resp
-                .get("error_message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            return Err(crate::session::SessionError::new(code, msg).into());
-        }
-    }
+    check_file_send_response(&send_resp)?;
 
     let final_url = if !file_url.is_empty() {
         file_url

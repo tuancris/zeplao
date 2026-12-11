@@ -7481,7 +7481,7 @@ impl ZaloGuiApp {
                                                         s_id.as_deref()
                                                             .and_then(|id| member_name_by_uid.get(id))
                                                             .map(|s| s.as_str())
-                                                            .unwrap_or(&thread_name)
+                                                            .unwrap_or("Thành viên")
                                                     } else {
                                                         &thread_name
                                                     };
@@ -7674,7 +7674,8 @@ impl ZaloGuiApp {
                                             && sender_trimmed != "0"
                                             && sender_trimmed != "Tôi"
                                             && sender_trimmed != "Bạn"
-                                            && !sender_trimmed.chars().all(|c| c.is_ascii_digit());
+                                            && !sender_trimmed.chars().all(|c| c.is_ascii_digit())
+                                            && !crate::history_sync::is_sync_global_user_id(sender_trimmed);
                                         let reply_name = if valid_sender {
                                             sender_trimmed.to_string()
                                         } else {

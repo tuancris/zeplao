@@ -4849,8 +4849,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
+                                let s = session_clone.lock().await.clone();
+                                let account_epoch = crate::account_manager::account_epoch();
                                 let paths = super::attachments::album_send_order(paths);
                                 let total = paths.len();
+                                let mut failures = Vec::new();
+                                let mut failed_paths = Vec::new();
+                                let mut unsent_caption = String::new();
                                 // Two or more still photos go out as one album; GIFs, videos
                                 // and files are sent standalone (same split as Zalo Web).
                                 let album_slots = super::attachments::plan_album_slots(&paths);
@@ -4868,6 +4873,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 // Sequential on purpose: concurrent uploads reorder the
                                 // resulting messages in the conversation.
                                 for (idx, path) in paths.into_iter().enumerate() {
+                                    if !session_matches_active(&s)
+                                        || account_epoch != crate::account_manager::account_epoch()
+                                    {
+                                        return;
+                                    }
                                     let fname = path
                                         .file_name()
                                         .and_then(|n| n.to_str())
@@ -4885,7 +4895,6 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
 
                                     let item_caption =
                                         if Some(idx) == caption_idx { caption.as_str() } else { "" };
-                                    let s = session_clone.lock().await.clone();
                                     let layout = album_slots[idx].map(|(slot, of)| {
                                         crate::chat::MediaGroupLayout::new(album_id.clone(), slot, of)
                                     });
@@ -4909,17 +4918,42 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         Err(e) => {
                                             let err_s = e.to_string();
                                             crate::logger::log_error("gui::send_attachment", &err_s);
-                                            let _ = gui_tx_clone.send(GuiEvent::SendFailed {
-                                                thread_id: to_id.clone(),
-                                                text: item_caption.to_string(),
-                                                error: format!("Lỗi gửi '{fname}': {err_s}"),
-                                            });
+                                            failures.push(format!("Không gửi được '{fname}': {err_s}"));
+                                            failed_paths.push(path);
+                                            if !item_caption.is_empty() {
+                                                unsent_caption = item_caption.to_string();
+                                            }
                                         }
                                     }
                                     ctx_clone.request_repaint();
                                 }
+                                if !session_matches_active(&s)
+                                    || account_epoch != crate::account_manager::account_epoch()
+                                {
+                                    return;
+                                }
+                                if !failures.is_empty() {
+                                    if caption_idx.is_none() {
+                                        unsent_caption = caption;
+                                    }
+                                    let mut error = failures.remove(0);
+                                    if !failures.is_empty() {
+                                        error.push_str(&format!(" (+{} tệp lỗi)", failures.len()));
+                                    }
+                                    let files = tokio::task::spawn_blocking(move || {
+                                        super::attachments::prepare_batch(failed_paths).items
+                                    }).await.unwrap_or_default();
+                                    let _ = gui_tx_clone.send(GuiEvent::AttachmentBatchFailed {
+                                        thread_id: to_id,
+                                        account_epoch,
+                                        files,
+                                        caption: unsent_caption,
+                                        error,
+                                    });
+                                    ctx_clone.request_repaint();
+                                    return;
+                                }
                                 if caption_idx.is_none() && !caption.trim().is_empty() {
-                                    let s = session_clone.lock().await.clone();
                                     let client_id = crate::chat::next_client_message_id();
                                     let res = if is_group {
                                         crate::chat::send_group_message_with_client_id(
@@ -5493,6 +5527,37 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                         }
                         WorkerCmd::FetchGroupMembers { group_id } => {
                             let session_clone = session.clone();
+                            let account_epoch = crate::account_manager::account_epoch();
+                            let repair_session = session.clone();
+                            let repair_group = group_id.clone();
+                            let repair_tx = gui_tx.clone();
+                            let repair_ctx = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = repair_session.lock().await.clone();
+                                let Some(login) = &s.login else { return };
+                                let db = crate::store::db_path_for_account(&login.uin);
+                                let ids = crate::store::MessageStore::open(&db)
+                                    .and_then(|store| store.unresolved_history_senders(&repair_group))
+                                    .unwrap_or_default();
+                                let senders = crate::history_sync::resolve_history_senders(&s, ids).await;
+                                if senders.is_empty()
+                                    || account_epoch != crate::account_manager::account_epoch()
+                                    || !session_matches_active(&s)
+                                {
+                                    return;
+                                }
+                                if let Err(e) = crate::store::MessageStore::open(&db)
+                                    .and_then(|mut store| store.repair_history_senders(&repair_group, &senders))
+                                {
+                                    crate::logger::log_error("repair_history_senders", &e.to_string());
+                                }
+                                let _ = repair_tx.send(GuiEvent::GroupHistorySendersResolved {
+                                    group_id: repair_group,
+                                    account_epoch,
+                                    senders,
+                                });
+                                repair_ctx.request_repaint();
+                            });
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {

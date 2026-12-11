@@ -1882,6 +1882,38 @@ impl MessageStore {
         Ok(n.max(0) as usize)
     }
 
+    pub(crate) fn unresolved_history_senders(&self, thread_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT sender_id FROM messages WHERE thread_id = ?1
+             AND is_outgoing = 0 AND length(sender_id) = 32
+             AND (sender_name IS NULL OR sender_name = '' OR sender_name = sender_id)",
+        )?;
+        let rows = stmt.query_map([thread_id], |row| row.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub(crate) fn repair_history_senders(
+        &mut self,
+        thread_id: &str,
+        senders: &std::collections::HashMap<String, crate::history_sync::HistorySender>,
+    ) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE messages SET sender_id = ?3, sender_name = ?4
+                 WHERE thread_id = ?1 AND sender_id = ?2 AND is_outgoing = 0
+                 AND (sender_name IS NULL OR sender_name = '' OR sender_name = sender_id)",
+            )?;
+            for (id, sender) in senders {
+                if let Some(name) = &sender.name {
+                    stmt.execute(params![thread_id, id, sender.uid, name])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Đọc toàn bộ lịch sử đã lưu của 1 thread (cũ → mới, không cap).
     /// Thread rất dài có thể nặng RAM — caller (stats) chỉ gọi khi cần số toàn DB.
     pub fn messages_for_all(&self, thread_id: &str) -> Result<Vec<StoredMessage>> {
@@ -2344,6 +2376,10 @@ impl MessageStore {
                 }
                 let cm = ChatMessage {
                     id: sm.msg_id,
+                    wire_ref: crate::message_model::WireMessageRef {
+                        sender: Some(serde_json::Value::String(sm.sender_id.clone())),
+                        ..Default::default()
+                    },
                     sender: if !sm.sender_name.is_empty() {
                         sm.sender_name
                     } else {
@@ -2397,6 +2433,14 @@ impl MessageStore {
                             && cm.kind != crate::message_model::MessageKind::Voice
                             && !crate::chat::is_voice_message(existing))
                 }) {
+                    if crate::history_sync::is_sync_global_user_id(&existing.sender)
+                        && crate::chat::sidebar_sender_id(&cm).is_some()
+                        && !crate::history_sync::is_sync_global_user_id(&cm.sender)
+                        && existing.id == cm.id
+                    {
+                        existing.sender = cm.sender.clone();
+                        existing.wire_ref.sender = cm.wire_ref.sender.clone();
+                    }
                     if existing.link_title.as_deref() == Some("sendBubbleMessage") {
                         existing.link_title = None;
                         existing.link_desc = None;
@@ -2624,7 +2668,7 @@ impl From<&ChatMessage> for StoredMessage {
             sender_id: if m.is_outgoing {
                 "0".into()
             } else {
-                m.sender.clone()
+                crate::chat::sidebar_sender_id(m).unwrap_or_else(|| m.sender.clone())
             },
             sender_name: m.sender.clone(),
             text: m.text.clone(),

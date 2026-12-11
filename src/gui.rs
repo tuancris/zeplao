@@ -774,6 +774,13 @@ pub enum GuiEvent {
         thread_id: String,
         msg: ChatMessage,
     },
+    AttachmentBatchFailed {
+        thread_id: String,
+        account_epoch: u64,
+        files: Vec<attachments::PreparedAttachment>,
+        caption: String,
+        error: String,
+    },
     /// Files resolved by a picker, paste or drop, ready to join the composer queue.
     AttachmentsPrepared(attachments::PreparedBatch),
     StickerImageReady {
@@ -814,6 +821,11 @@ pub enum GuiEvent {
     GroupPostingRestrictionLoaded {
         requested_at: std::time::Instant,
         restricted: bool,
+    },
+    GroupHistorySendersResolved {
+        group_id: String,
+        account_epoch: u64,
+        senders: HashMap<String, crate::history_sync::HistorySender>,
     },
     GroupMembersLoaded {
         group_id: String,
@@ -4816,6 +4828,24 @@ impl ZaloGuiApp {
                     }
                     self.status_msg = format!("Đã gửi đính kèm lúc {}", crate::ui::clock());
                 }
+                GuiEvent::AttachmentBatchFailed {
+                    thread_id,
+                    account_epoch,
+                    files,
+                    caption,
+                    error,
+                } => {
+                    if account_epoch != crate::account_manager::account_epoch() {
+                        continue;
+                    }
+                    if self.threads.get(self.selected_thread_index).is_some_and(|t| t.id == thread_id) {
+                        self.queue_attachments(ctx, files, 0);
+                        if self.input_message.is_empty() {
+                            self.input_message = caption;
+                        }
+                    }
+                    self.show_toast(error);
+                }
                 GuiEvent::QuoteSent {
                     client_message_id,
                     thread_id,
@@ -5564,6 +5594,20 @@ impl ZaloGuiApp {
                             if thread.presentation.posting_restricted != Some(restricted) {
                                 thread.presentation.posting_restricted = Some(restricted);
                                 self.persist_threads_async();
+                            }
+                        }
+                    }
+                }
+                GuiEvent::GroupHistorySendersResolved { group_id, account_epoch, senders } => {
+                    if account_epoch == crate::account_manager::account_epoch() {
+                        if let Some(thread) = self.threads.iter_mut().find(|t| t.id == group_id) {
+                            for msg in &mut thread.messages {
+                                if let Some(sender) = senders.get(&msg.sender) {
+                                    if let Some(name) = &sender.name {
+                                        msg.sender = name.clone();
+                                        msg.wire_ref.sender = Some(serde_json::json!(sender.uid));
+                                    }
+                                }
                             }
                         }
                     }
@@ -8317,7 +8361,12 @@ impl ZaloGuiApp {
             self.pending_attachments.iter().map(|a| a.path.clone()).collect();
         let mut rejected = truncated;
         let mut added = 0usize;
+        let mut unsupported = std::collections::BTreeSet::new();
         for item in items {
+            if let Some(ext) = crate::chat::unsupported_attachment_extension(&item.path) {
+                unsupported.insert(format!(".{}", ext.to_ascii_lowercase()));
+                continue;
+            }
             let (n_added, n_rejected) = attachments::merge_into_queue(
                 &mut queued_paths,
                 vec![item.path.clone()],
@@ -8349,6 +8398,12 @@ impl ZaloGuiApp {
             self.composer_focus_pending = true;
         }
         let total = self.pending_attachments.len();
+        if !unsupported.is_empty() {
+            let extensions = unsupported.into_iter().collect::<Vec<_>>().join(", ");
+            let queued = if added > 0 { format!(" Đã đính kèm {added} tệp.") } else { String::new() };
+            self.show_toast(format!("Zalo không hỗ trợ gửi trực tiếp tệp {extensions}.{queued}"));
+            return;
+        }
         let msg = match (added, rejected) {
             (0, 0) => "Không có tập tin mới để đính kèm".to_string(),
             (a, 0) => format!("Đã thêm {a} tệp ({total} đang chờ) — nhấn Enter để gửi"),

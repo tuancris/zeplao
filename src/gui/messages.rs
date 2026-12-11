@@ -5074,8 +5074,10 @@ pub(super) fn render_chat_bubble(
 
     let sender_is_name = !msg.sender.is_empty()
         && msg.sender != "0"
-        && !msg.sender.chars().all(|c| c.is_ascii_digit());
-    let show_group_sender = !msg.is_outgoing && !prev_same_sender && is_group && sender_is_name;
+        && !msg.sender.chars().all(|c| c.is_ascii_digit())
+        && !crate::history_sync::is_sync_global_user_id(&msg.sender);
+    let display_sender = if sender_is_name { &msg.sender } else { thread_name };
+    let show_group_sender = !msg.is_outgoing && !prev_same_sender && is_group;
 
     // Pre-measure exact content width for both outgoing and incoming bubbles so every bubble,
     // photo, and call card hugs its content tightly without horizontal overflow or inner/outer frame mismatch.
@@ -5282,7 +5284,7 @@ pub(super) fn render_chat_bubble(
         let sender_w = if show_group_sender {
             ui.fonts(|f| {
                 f.layout_no_wrap(
-                    truncate_chars(&msg.sender, 22).into_owned(),
+                    truncate_chars(display_sender, 22).into_owned(),
                     FontId::proportional(12.0),
                     Color32::WHITE,
                 )
@@ -5528,11 +5530,6 @@ pub(super) fn render_chat_bubble(
         out_resp.inner
     } else {
         ui.horizontal_top(|ui| {
-            let display_sender = if sender_is_name {
-                &msg.sender
-            } else {
-                thread_name
-            };
             let sender_accent = avatar_color_for(display_sender, false);
 
             // Sender Avatar (only on first message of a consecutive group)
@@ -5600,19 +5597,23 @@ pub(super) fn render_chat_bubble(
                         ui.set_max_width(content_width);
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                             if show_group_sender {
-                                let sender_resp = ui
-                                    .add(
-                                        egui::Label::new(
-                                            RichText::new(truncate_chars(display_sender, 22))
-                                                .color(sender_accent)
-                                                .size(12.0)
-                                                .strong(),
-                                        )
-                                        .sense(Sense::click()),
-                                    )
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text(format!("Xem thông tin {display_sender}"));
-                                if sender_resp.clicked() {
+                                let label = egui::Label::new(
+                                    RichText::new(truncate_chars(display_sender, 22))
+                                        .color(sender_accent)
+                                        .size(12.0)
+                                        .strong(),
+                                );
+                                let clickable = sender_is_name || crate::chat::sidebar_sender_id(msg).is_some();
+                                let clicked = if clickable {
+                                    ui.add(label.sense(Sense::click()))
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(format!("Xem thông tin {display_sender}"))
+                                        .clicked()
+                                } else {
+                                    ui.add(label);
+                                    false
+                                };
+                                if clicked {
                                     sender_action = Some(BubbleAction::OpenMentionProfile {
                                         name: display_sender.to_string(),
                                     });

@@ -2451,6 +2451,9 @@ pub fn reset_for_account_switch() {
     if let Ok(mut m) = NOISED_TO_THREAD_ID.lock() {
         m.clear();
     }
+    if let Ok(mut cache) = HISTORY_SENDERS.lock() {
+        *cache = Default::default();
+    }
     if let Ok(mut s) = PROCESSED_SYNC_V2_URLS.lock() {
         s.clear();
     }
@@ -2517,8 +2520,94 @@ pub fn map_sync_v2_partition_id(raw_part_id: &str) -> (String, Option<bool>) {
     (bare.to_string(), is_group_hint)
 }
 
-/// Kiểm tra + đánh dấu `(sync_id, batch_type, url)` đã xử lý chưa (tránh xử lý
-/// trùng giữa WebSocket và `lp_ctl`, vốn sẽ làm hỏng ratchet giải mã).
+/// Recognize the opaque user ID stored in phone-history archives.
+pub(crate) fn is_sync_global_user_id(id: &str) -> bool {
+    id.len() == 32
+        && id.bytes().all(|b| b.is_ascii_alphanumeric())
+        && id.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+#[derive(Clone)]
+pub struct HistorySender {
+    pub(crate) uid: String,
+    pub(crate) name: Option<String>,
+}
+
+type HistorySenders = std::collections::HashMap<String, HistorySender>;
+static HISTORY_SENDERS: std::sync::LazyLock<std::sync::Mutex<(String, HistorySenders)>> =
+    std::sync::LazyLock::new(|| std::sync::Mutex::new(Default::default()));
+
+fn parse_history_sender_ids(response: &serde_json::Value, requested: &[String]) -> HistorySenders {
+    if crate::chat::pick_str(response, &["error_code"]).as_deref() != Some("0") {
+        return Default::default();
+    }
+    let Some(data) = response.pointer("/data/data").or_else(|| response.get("data")) else {
+        return Default::default();
+    };
+    requested.iter().filter_map(|id| {
+        let uid = crate::chat::pick_str(data, &[id])
+            .filter(|uid| uid != "0" && uid.bytes().all(|b| b.is_ascii_digit()))?;
+        Some((id.clone(), HistorySender { uid, name: None }))
+    }).collect()
+}
+
+/// Convert archive sender identifiers to account-local IDs and load their mini profiles.
+pub(crate) async fn resolve_history_senders(
+    s: &Session,
+    ids: Vec<String>,
+) -> HistorySenders {
+    let Some(login) = &s.login else { return Default::default() };
+    let account = &login.uin;
+    let ids: std::collections::BTreeSet<_> = ids.into_iter()
+        .filter(|id| is_sync_global_user_id(id))
+        .collect();
+    let mut resolved = HistorySenders::new();
+    if let Ok(cache) = HISTORY_SENDERS.lock() {
+        if cache.0 == *account {
+            resolved.extend(ids.iter().filter_map(|id| {
+                cache.1.get(id).cloned().map(|sender| (id.clone(), sender))
+            }));
+        }
+    }
+    let missing: Vec<_> = ids.into_iter().filter(|id| !resolved.contains_key(id)).collect();
+    for chunk in missing.chunks(100) {
+        let body = serde_json::json!({ "globalUids": serde_json::json!(chunk).to_string() });
+        let Ok(params) = s.encoded_params(&body) else { continue };
+        let url = format!("{}/api/gid/decrypt?{}&params={params}", s.domains.profile, s.common_params());
+        if let Ok(response) = s.get(&url).await {
+            let response = s.maybe_decrypt(response, s.session_key_bytes()).await;
+            resolved.extend(parse_history_sender_ids(&response, chunk));
+        }
+    }
+    let uids: Vec<_> = resolved.values()
+        .filter(|sender| sender.name.is_none() && sender.uid != *account)
+        .map(|sender| sender.uid.clone())
+        .collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    let mut profiles = serde_json::Map::new();
+    for chunk in uids.chunks(50) {
+        if let Ok(loaded) = crate::chat::get_mini_profiles(s, chunk).await {
+            profiles.extend(loaded);
+        }
+    }
+    for sender in resolved.values_mut().filter(|sender| sender.name.is_none()) {
+        sender.name = if sender.uid == *account {
+            Some(login.display_name.clone())
+        } else {
+            profiles.get(&sender.uid)
+                .and_then(|p| crate::chat::pick_str(p, &["displayName", "zaloName", "name"]))
+                .filter(|name| name != &sender.uid && !is_sync_global_user_id(name))
+        };
+    }
+    if let Ok(mut cache) = HISTORY_SENDERS.lock() {
+        if cache.0 != *account || cache.1.len() > 5000 {
+            *cache = (account.clone(), Default::default());
+        }
+        cache.1.extend(resolved.clone());
+    }
+    resolved
+}
+
+/// Deduplicate a batch before it advances the session ratchet.
 pub fn mark_sync_v2_batch_seen(sync_id: &str, batch_type: u8, url: &str) -> bool {
     let key = format!("{sync_id}:{batch_type}:{url}");
     if let Ok(mut set) = PROCESSED_SYNC_V2_URLS.lock() {
@@ -3214,13 +3303,22 @@ fn decode_sync_v2_proto_message(
     uin: &str,
     my_name: &str,
     peer_thread_name: &str,
+    sender: Option<&HistorySender>,
 ) -> crate::store::StoredMessage {
     let (mapped_sender, _) = map_sync_v2_partition_id(&m.sender_id);
-    let is_outgoing = (!uin.is_empty()) && (mapped_sender == uin || m.sender_id == uin);
+    let resolved_uid = sender.map_or(mapped_sender.as_str(), |sender| &sender.uid);
+    let is_outgoing = !uin.is_empty() && (resolved_uid == uin || m.sender_id == uin);
     let sender_name = if is_outgoing {
         my_name.to_string()
     } else {
-        peer_thread_name.to_string()
+        sender.and_then(|sender| sender.name.clone())
+            .unwrap_or_else(|| peer_thread_name.to_string())
+    };
+    // Keep the archive ID available for repair if Zalo has not provided a name yet.
+    let mapped_sender = if !is_outgoing && sender_name.is_empty() && sender.is_some() {
+        m.sender_id.clone()
+    } else {
+        resolved_uid.to_string()
     };
     let real_sender_id = if is_outgoing {
         uin.to_string()
@@ -3755,6 +3853,14 @@ pub(crate) async fn import_sync_v2_messages_inner(
             decompressed.len()
         )
     })?;
+    let group_sender_ids = partitions.iter()
+        .filter(|part| map_sync_v2_partition_id(&part.id).1 == Some(true))
+        .flat_map(|part| &part.messages)
+        .map(|msg| msg.sender_id.as_str())
+        .filter(|id| is_sync_global_user_id(id))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter().map(str::to_owned).collect();
+    let senders = resolve_history_senders(s, group_sender_ids).await;
     let db_path = crate::store::db_path_for_account(&uin);
     let mut store = crate::store::MessageStore::open(&db_path)?;
     let my_name = s.login.as_ref().map(|l| l.display_name.clone()).unwrap_or_else(|| "Tôi".into());
@@ -3811,12 +3917,14 @@ pub(crate) async fn import_sync_v2_messages_inner(
                     )
                 })
                 .unwrap_or_default();
+            let sender = senders.get(&m.sender_id);
             let sm = decode_sync_v2_proto_message(
                 m,
                 &thread_id,
                 &uin,
                 &my_name,
                 &peer_thread_name,
+                sender,
             );
             if sm.raw_json.contains("oa_card") {
                 part_oa_cards += 1;
@@ -3874,6 +3982,44 @@ pub(crate) async fn import_sync_v2_messages_inner(
 #[cfg(test)]
 mod container_toc_tests {
     use super::*;
+
+    #[test]
+    fn archive_sender_is_resolved_on_fresh_import_and_in_existing_group() {
+        use crate::store::MessageStore;
+
+        let id = "ABCDEFGHIJKLMNOP0123456789ABCDEF";
+        assert!(is_sync_global_user_id(id));
+        let parsed = || ParsedProtoMsg {
+            sender_id: id.into(),
+            global_id: "101".into(),
+            content: "Xin chào".into(),
+            ..Default::default()
+        };
+        let response = serde_json::json!({"error_code": 0, "data": {"data": {
+            (id): "1234", "unexpected": "5678"
+        }}});
+        let mut senders = parse_history_sender_ids(&response, &[id.into()]);
+        let sender = senders.get_mut(id).unwrap();
+        sender.name = Some("Nguyễn An".into());
+        assert_eq!(senders.len(), 1);
+
+        let fresh = decode_sync_v2_proto_message(parsed(), "42", "9", "Tôi", "", senders.get(id));
+        assert_eq!(fresh.sender_id, "1234");
+        assert_eq!(fresh.sender_name, "Nguyễn An");
+        let old = decode_sync_v2_proto_message(parsed(), "42", "9", "Tôi", "", None);
+        let mut store = MessageStore::open(":memory:").unwrap();
+        store.upsert_message(&old).unwrap();
+        assert_eq!(store.unresolved_history_senders("42").unwrap(), [id]);
+        store.repair_history_senders("99", &senders).unwrap();
+        assert_eq!(store.unresolved_history_senders("42").unwrap(), [id]);
+        store.repair_history_senders("42", &senders).unwrap();
+
+        let mut threads = vec![Thread { id: "42".into(), is_group: true, ..Thread::default() }];
+        store.hydrate_threads(&mut threads, 10).unwrap();
+        assert_eq!(threads[0].messages[0].sender, "Nguyễn An");
+        assert_eq!(crate::chat::sidebar_sender_id(&threads[0].messages[0]).as_deref(), Some("1234"));
+        assert!(store.unresolved_history_senders("42").unwrap().is_empty());
+    }
 
     #[test]
     fn backup_photo_source_is_recognized_and_repairs_old_placeholder() {

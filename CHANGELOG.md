@@ -3,6 +3,13 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.24] - 2026-12-11
+
+### Fixed
+
+- Show group member names in synced phone history on Windows and macOS. Opening a group also repairs names in previously synced messages when Zalo can resolve the sender. No new sync is needed.
+- Warn when a file type such as .exe cannot be sent directly through Zalo. If a supported attachment fails to send, show the error and keep the failed file available to retry in the open conversation.
+
 ## [1.1.23] - 2026-12-11
 
 ### Fixed
