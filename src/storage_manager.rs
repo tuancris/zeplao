@@ -261,7 +261,9 @@ pub fn write_unique_file_atomic(
 ) -> Result<(String, String), String> {
     use std::io::Write;
 
-    std::fs::create_dir_all(target_dir)
+    let target_dir = std::path::absolute(target_dir)
+        .map_err(|e| format!("Không thể xác định thư mục lưu file: {e}"))?;
+    std::fs::create_dir_all(&target_dir)
         .map_err(|e| format!("Không thể tạo thư mục lưu file: {e}"))?;
 
     let (stem, ext) = match name.rfind('.') {

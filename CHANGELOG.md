@@ -3,6 +3,12 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.23] - 2026-12-11
+
+### Fixed
+
+- Open the actual download folder and select the saved file from the download notification on Windows and macOS, including paths with spaces and Vietnamese names. If the file can no longer be selected, open its containing folder when available.
+
 ## [1.1.22] - 2026-12-10
 
 ### Fixed

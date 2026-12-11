@@ -24,6 +24,8 @@ use crate::session::Session;
 mod app_lock_ui;
 pub(crate) mod attachments;
 mod color_emoji;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+mod file_manager;
 pub(crate) mod messages;
 mod modals;
 mod poll_card;
@@ -6431,15 +6433,16 @@ impl ZaloGuiApp {
 /// Hiện file trong trình quản lý file của OS (Finder/Explorer/xdg-open cha).
 /// Fire-and-forget: lỗi mở bị bỏ qua, không bao giờ panic UI (#102).
 fn reveal_in_file_manager(path: &str) {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     {
-        let _ = std::process::Command::new("open").args(["-R", path]).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{path}"))
-            .spawn();
+        let path = std::path::PathBuf::from(path);
+        let _ = std::thread::Builder::new()
+            .name("reveal-file".into())
+            .spawn(move || {
+                if let Err(err) = file_manager::reveal(&path) {
+                    eprintln!("Could not reveal {}: {err:#}", path.display());
+                }
+            });
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {

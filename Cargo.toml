@@ -1,6 +1,6 @@
 [package]
 name = "zeplao"
-version = "1.1.22"
+version = "1.1.23"
 edition = "2021"
 authors = ["ZepLao contributors", "TIPC1110 (ctdozlite)", "Đỗ Thành (thanhdo1110, ctdozlite)"]
 description = "ZepLao - unofficial native multi-account messaging client compatible with Zalo (Windows, macOS). Not affiliated with VNG/Zalo. Based on ctdozlite."
@@ -68,7 +68,7 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSDockTile", "NSResponder"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.54", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows = { version = "0.54", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 windows-sys = { version = "0.61.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
