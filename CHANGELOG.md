@@ -3,6 +3,12 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.25] - 2026-12-14
+
+### Fixed
+
+- Place the caret after the automatic @mention when replying to a group message on Windows and macOS, so typing continues after the recipient's name.
+
 ## [1.1.24] - 2026-12-11
 
 ### Fixed

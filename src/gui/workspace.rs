@@ -257,20 +257,49 @@ fn insert_composer_mention(
         return false;
     };
     *draft = new_text;
-    if let Some(mut state) = egui::TextEdit::load_state(ctx, composer_id) {
-        let cursor = egui::text::CCursor::new(new_cursor_char);
-        state
-            .cursor
-            .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
-        state.store(ctx, composer_id);
-    }
+    accept_composer_mention(ctx, composer_id, at, name, new_cursor_char);
+    true
+}
+
+fn accept_composer_mention(
+    ctx: &egui::Context,
+    composer_id: Id,
+    at: usize,
+    name: String,
+    cursor_char: usize,
+) {
+    let mut state = egui::TextEdit::load_state(ctx, composer_id).unwrap_or_default();
+    let cursor = egui::text::CCursor::new(cursor_char);
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+    state.store(ctx, composer_id);
     ctx.data_mut(|data| {
         data.insert_temp(
             composer_id.with("mention_suppression"),
             ComposerMentionSuppression::Accepted { at, name },
         );
     });
-    true
+}
+
+fn insert_reply_mention(ctx: &egui::Context, composer_id: Id, draft: &mut String, name: String) {
+    let mention = format!("@{name}");
+    let existing = draft.match_indices(&mention).find(|&(start, _)| {
+        (start == 0 || draft[..start].ends_with(char::is_whitespace))
+            && (start + mention.len() == draft.len()
+                || draft[start + mention.len()..].starts_with(char::is_whitespace))
+    });
+    let at = if let Some((start, _)) = existing {
+        start
+    } else {
+        *draft = format!("{mention} {}", draft.trim_start());
+        0
+    };
+    let end = at + mention.len();
+    if !draft[end..].starts_with(' ') {
+        draft.insert(end, ' ');
+    }
+    accept_composer_mention(ctx, composer_id, at, name, draft[..end + 1].chars().count());
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -386,6 +415,45 @@ mod composer_mention_tests {
         );
         draft.replace_range(..draft.find(' ').unwrap(), "@h");
         assert_eq!(composer_mention_query(&ctx, id, &draft, "@h"), Some((0, "h")));
+    }
+
+    #[test]
+    fn typing_after_reply_inserts_text_after_the_mention() {
+        let name = "Nguyễn Hoàng";
+        let prefix = format!("@{name} ");
+        for (initial, suffix) in [
+            (String::new(), ""),
+            ("bản nháp".to_owned(), "bản nháp"),
+            (format!("{prefix}bản nháp"), "bản nháp"),
+        ] {
+            let ctx = egui::Context::default();
+            let id = Id::new("reply_composer");
+            let mut draft = initial;
+            let mut old_state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+            old_state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(0),
+            )));
+            old_state.store(&ctx, id);
+
+            insert_reply_mention(&ctx, id, &mut draft, name.to_owned());
+            assert_eq!(draft, format!("{prefix}{suffix}"));
+            assert_eq!(composer_mention_query(&ctx, id, &draft, &prefix), None);
+
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut draft).id(id)).request_focus();
+                });
+            });
+            let _ = ctx.run(egui::RawInput {
+                events: vec![egui::Event::Text("ở đây ".to_owned())],
+                ..Default::default()
+            }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.add(egui::TextEdit::multiline(&mut draft).id(id));
+                });
+            });
+            assert_eq!(draft, format!("{prefix}ở đây {suffix}"));
+        }
     }
 
     #[test]
@@ -7690,15 +7758,9 @@ impl ZaloGuiApp {
                                                 })
                                                 .unwrap_or_default()
                                         };
-                                        if !reply_name.is_empty()
-                                            && !self.input_message.contains(&format!("@{reply_name}"))
-                                        {
-                                            let rest = self.input_message.trim_start();
-                                            self.input_message = if rest.is_empty() {
-                                                format!("@{reply_name} ")
-                                            } else {
-                                                format!("@{reply_name} {rest}")
-                                            };
+                                        if !reply_name.is_empty() {
+                                            insert_reply_mention(ctx, composer_id, &mut self.input_message, reply_name);
+                                            mention_candidates.clear();
                                         }
                                     }
                                     self.replying_to = Some(m);
