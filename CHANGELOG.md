@@ -3,6 +3,11 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.30] - 2026-12-15
+
+- Start a direct chat from a group member name, a profile, a mention or a phone lookup, even before the first message. Recipient privacy settings still apply. Switch back to Messages and preserve the previous draft.
+- Show group owner and admin roles below the name and reserve room for member actions. Hover over a shortened name to see it in full.
+
 ## [1.1.29] - 2026-12-15
 
 - Open downloads the attachment to your configured folder and launches the saved document in its default desktop app. Save remains download-only. In-chat preview and the full viewer are still available via Preview.

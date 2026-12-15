@@ -3976,55 +3976,35 @@ impl ZaloGuiApp {
                                                 ui.spacing_mut().item_spacing = Vec2::new(0.0, 5.0);
                                                 for m in filtered_members {
                                                     ui.horizontal(|ui| {
-                                                        let (av_r, _) = ui.allocate_exact_size(
-                                                            Vec2::new(26.0, 26.0),
-                                                            Sense::hover(),
-                                                        );
+                                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                                        let (av_r, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
                                                         paint_user_avatar(
-                                                            ui.painter(),
-                                                            av_r.center(),
-                                                            13.0,
-                                                            &m.name,
-                                                            false,
-                                                            m.avatar.as_deref(),
-                                                            &self.sticker_textures,
-                                                            &mut self.loading_stickers,
+                                                            ui.painter(), av_r.center(), 14.0, &m.name, false,
+                                                            m.avatar.as_deref(), &self.sticker_textures, &mut self.loading_stickers,
                                                         );
-
-                                                        ui.add_space(4.0);
-                                                        ui.vertical(|ui| {
-                                                            ui.horizontal(|ui| {
-                                                                ui.label(
-                                                                    RichText::new(truncate_chars(
-                                                                        &m.name, 16,
-                                                                    ))
-                                                                    .size(12.0)
-                                                                    .color(pal.text_primary)
-                                                                    .strong(),
-                                                                );
-                                                                if m.role == "creator" {
-                                                                    ui.label(
-                                                                        RichText::new(
-                                                                            "Trưởng nhóm",
-                                                                        )
-                                                                        .size(9.5)
-                                                                        .color(Color32::from_rgb(
-                                                                            245, 158, 11,
-                                                                        )),
-                                                                    );
-                                                                } else if m.role == "admin" {
-                                                                    ui.label(
-                                                                        RichText::new("Phó nhóm")
-                                                                            .size(9.5)
-                                                                            .color(
-                                                                                pal.primary_hover,
-                                                                            ),
-                                                                    );
+                                                        let role = match m.role.as_str() {
+                                                            "creator" | "Trưởng nhóm" => Some(("Trưởng nhóm", Color32::from_rgb(245, 158, 11))),
+                                                            "admin" | "Phó nhóm" => Some(("Phó nhóm", pal.primary_hover)),
+                                                            _ => None,
+                                                        };
+                                                        let width = (ui.available_width() - 64.0).max(1.0);
+                                                        ui.allocate_ui_with_layout(
+                                                            Vec2::new(width, 34.0), Layout::top_down(Align::Min), |ui| {
+                                                                ui.set_width(width);
+                                                                ui.spacing_mut().item_spacing.y = 1.0;
+                                                                ui.spacing_mut().interact_size.y = 0.0;
+                                                                if role.is_none() { ui.add_space(8.0); }
+                                                                let name = RichText::new(&m.name).size(12.5).color(pal.text_primary).strong();
+                                                                if ui.add(egui::Label::new(name).truncate()).on_hover_text(&m.name)
+                                                                    .interact(Sense::click()).on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                                                                    open_chat_member = Some(m.clone());
                                                                 }
-                                                            });
-                                                        });
-
-                                                        ui.with_layout(
+                                                                if let Some((label, color)) = role {
+                                                                    ui.add(egui::Label::new(RichText::new(label).size(10.5).color(color)).truncate());
+                                                                }
+                                                            },
+                                                        );
+    ui.with_layout(
                                                             Layout::right_to_left(Align::Center),
                                                             |ui| {
                                                                 let chat_btn = ui
@@ -5799,28 +5779,9 @@ impl ZaloGuiApp {
         }
 
         if let Some(m) = open_chat_member {
-            if let Some(idx) = self.threads.iter().position(|t| t.id == m.id) {
-                self.selected_thread_index = idx;
-            } else {
-                self.threads.insert(
-                    0,
-                    Thread {
-                        presentation: Default::default(),
-                        unread: Default::default(),
-                        id: m.id.clone(),
-                        name: m.name.clone(),
-                        preview: "Bắt đầu cuộc trò chuyện".to_string(),
-                        time: crate::ui::clock(),
-                        avatar: m.avatar.clone(),
-                        is_group: false,
-                        messages: Vec::new(),
-                        vanish: None,
-                    },
-                );
-                self.selected_thread_index = 0;
-                self.persist_threads_async();
-            }
-            self.show_toast(format!("Đã mở cuộc trò chuyện với {}", m.name));
+            self.open_direct_chat(&m.id, &m.name, m.avatar);
+            ctx.request_repaint();
+            return;
         }
 
         if let Some(uid) = view_profile_member {

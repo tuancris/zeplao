@@ -319,7 +319,94 @@ pub(crate) fn compute_call_per_page(stage_w: f32) -> usize {
     (cols * 2).max(2)
 }
 
+fn direct_chat_target(threads: &[Thread], raw: &str) -> Option<(String, Option<usize>)> {
+    let uid = crate::feed::clean_feed_uid(raw);
+    if uid.is_empty() || uid == "0" {
+        return None;
+    }
+    let index = threads.iter().position(|t| !t.is_group && t.id == uid);
+    Some((uid, index))
+}
+
+#[test]
+fn first_dm_uses_member_uid_without_friendship_or_history() {
+    let mut threads = vec![Thread { id: "123".into(), is_group: true, ..Default::default() }];
+    assert_eq!(direct_chat_target(&threads, "123_4"), Some(("123".into(), None)));
+    threads.push(Thread { id: "123".into(), ..Default::default() });
+    assert_eq!(direct_chat_target(&threads, "123"), Some(("123".into(), Some(1))));
+    assert_eq!(direct_chat_target(&threads, ""), None);
+}
+
 impl ZaloGuiApp {
+    pub(super) fn open_direct_chat(&mut self, raw: &str, name: &str, avatar: Option<String>) {
+        let Some((uid, existing)) = direct_chat_target(&self.threads, raw) else {
+            self.show_toast("Không xác định được tài khoản người nhận");
+            return;
+        };
+        self.search_query.clear();
+        self.phone_modal_open = false;
+        self.feed_modal_open = false;
+        self.contacts_view_open = false;
+        self.info_drawer_open = false;
+        self.in_chat_search_open = false;
+        self.filter_starred_only = false;
+        self.thread_filter = ThreadFilter::All;
+        self.settings.active_chat_folder.clear();
+        if let Some(idx) = existing {
+            if self.is_thread_hidden_locked(&uid, self.threads[idx].presentation.hidden) {
+                self.open_hidden_pin_modal(HiddenPinAction::UnlockThread {
+                    idx, thread_id: uid, is_group: false,
+                });
+                return;
+            }
+            self.switch_thread_with_draft(idx);
+        } else {
+            let opened = Thread {
+                id: uid.clone(),
+                name: name.to_owned(),
+                preview: "Bắt đầu cuộc trò chuyện".into(),
+                time: crate::ui::clock(),
+                avatar: avatar.filter(|a| !a.is_empty()),
+                is_group: false,
+                messages: Vec::new(),
+                presentation: Default::default(),
+                unread: Default::default(),
+                // Khôi phục vanish đã lưu TRƯỚC khi persist: thread mới
+                    // `vanish: None` + persist ngay sẽ ghi đè policy trong
+                    // SQLite thành tắt → tin cũ ngừng tự xoá (#1260).
+                    vanish: {
+                        let db = crate::store::db_path_for_account(&self.user_uin);
+                        crate::store::MessageStore::open(&db)
+                            .ok()
+                            .and_then(|st| st.load_thread_vanish(&uid))
+                            .filter(|(d, _)| *d > 0)
+                            .map(|(duration_sec, started_at_sec)| {
+                                crate::chat::VanishSetting {
+                                    duration_sec,
+                                    started_at_sec,
+                                }
+                            })
+                    },
+                };
+                // Đăng ký watch trước persist để sweep tick 2s không bỏ lỡ (#1260).
+                if opened.vanish.as_ref().is_some_and(|v| v.enabled()) {
+                    if let Ok(mut watch) = VANISH_THREADS.lock() {
+                        if !watch.contains(&opened.id) {
+                            watch.push(opened.id.clone());
+                        }
+                    }
+                }
+                // Keep the old selection valid until its draft has been saved.
+            let idx = self.threads.len();
+            self.threads.push(opened);
+            self.switch_thread_with_draft(idx);
+            self.threads[..=idx].rotate_right(1);
+            self.selected_thread_index = 0;
+            self.persist_threads_async();
+        }
+    }
+
+
     pub(super) fn render_profile_popover(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.profile_menu_open {
             return;
@@ -1579,55 +1666,7 @@ impl ZaloGuiApp {
         }
 
         if let Some(prof) = open_chat_user {
-            if let Some(idx) = self.threads.iter().position(|t| t.id == prof.user_id) {
-                self.selected_thread_index = idx;
-            } else {
-                let opened = Thread {
-                    presentation: Default::default(),
-                    unread: Default::default(),
-                    id: prof.user_id.clone(),
-                    name: prof.display_name.clone(),
-                    preview: format!("SĐT: {}", prof.phone),
-                    time: crate::ui::clock(),
-                    avatar: if prof.avatar.is_empty() {
-                        None
-                    } else {
-                        Some(prof.avatar)
-                    },
-                    is_group: false,
-                    messages: Vec::new(),
-                    // Khôi phục vanish đã lưu TRƯỚC khi persist: thread mới
-                    // `vanish: None` + persist ngay sẽ ghi đè policy trong
-                    // SQLite thành tắt → tin cũ ngừng tự xoá (#1260).
-                    vanish: {
-                        let db = crate::store::db_path_for_account(&self.user_uin);
-                        crate::store::MessageStore::open(&db)
-                            .ok()
-                            .and_then(|st| st.load_thread_vanish(&prof.user_id))
-                            .filter(|(d, _)| *d > 0)
-                            .map(|(duration_sec, started_at_sec)| {
-                                crate::chat::VanishSetting {
-                                    duration_sec,
-                                    started_at_sec,
-                                }
-                            })
-                    },
-                };
-                // Đăng ký watch trước persist để sweep tick 2s không bỏ lỡ (#1260).
-                if opened.vanish.as_ref().is_some_and(|v| v.enabled()) {
-                    if let Ok(mut watch) = VANISH_THREADS.lock() {
-                        if !watch.contains(&opened.id) {
-                            watch.push(opened.id.clone());
-                        }
-                    }
-                }
-                self.threads.insert(0, opened);
-                self.selected_thread_index = 0;
-                self.persist_threads_async();
-            }
-            self.search_query.clear();
-            self.phone_modal_open = false;
-            self.show_toast(format!("Đã mở cuộc trò chuyện với {}", prof.display_name));
+            self.open_direct_chat(&prof.user_id, &prof.display_name, Some(prof.avatar));
         }
 
         if let Some((uid, uname)) = add_friend_user {
@@ -10358,29 +10397,7 @@ impl ZaloGuiApp {
             }
             close_sheet = true;
         } else if action_open_dm {
-            let uid = sheet.uid.clone();
-            if let Some(idx) = self.threads.iter().position(|t| t.id == uid && !t.is_group) {
-                self.selected_thread_index = idx;
-            } else {
-                self.threads.insert(
-                    0,
-                    Thread {
-                        presentation: Default::default(),
-                        unread: Default::default(),
-                        id: uid,
-                        name: sheet.name.clone(),
-                        preview: "Bắt đầu cuộc trò chuyện".to_string(),
-                        time: crate::ui::clock(),
-                        avatar: sheet.avatar.clone(),
-                        is_group: false,
-                        messages: Vec::new(),
-                        vanish: None,
-                    },
-                );
-                self.selected_thread_index = 0;
-                self.persist_threads_async();
-            }
-            self.show_toast(format!("Đã mở cuộc trò chuyện với {}", sheet.name));
+            self.open_direct_chat(&sheet.uid, &sheet.name, sheet.avatar.clone());
             close_sheet = true;
         } else if action_call_free {
             self.start_outgoing_call(
@@ -12709,6 +12726,13 @@ impl ZaloGuiApp {
                                     .color(pal.text_primary)
                                     .strong(),
                             );
+                            let uid = crate::feed::clean_feed_uid(&prof.uid);
+                            if uid == crate::feed::clean_feed_uid(&self.feed_target_uid)
+                                && !uid.is_empty() && uid != self.user_uin
+                                && ui.button(format!("{} Nhắn tin", lucide::SEND)).clicked()
+                            {
+                                self.open_direct_chat(&uid, &prof_name, Some(prof_ava.clone()));
+                            }
                             if !prof.status.is_empty() {
                                 ui.label(
                                     RichText::new(&prof.status)

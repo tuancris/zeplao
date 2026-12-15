@@ -2470,16 +2470,31 @@ pub(crate) async fn send_message_with_client_id(
     let form = format!("params={params}");
     let resp = s.post_form(&url, form).await?;
     let resp = s.maybe_decrypt(resp, s.session_key_bytes()).await;
-    if let Some(code) = resp.get("error_code").and_then(Value::as_i64) {
-        if code != 0 {
-            let msg = resp
-                .get("error_message")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown");
-            return Err(crate::session::SessionError::new(code, msg).into());
+    check_direct_send_response(&resp)?;
+    Ok(resp)
+}
+
+fn check_direct_send_response(resp: &Value) -> Result<()> {
+    for result in [Some(resp), resp.get("data")].into_iter().flatten() {
+        if let Some(code) = pick_str(result, &["error_code"]).and_then(|v| v.parse::<i64>().ok()) {
+            if code != 0 {
+                let msg = result.get("error_message").and_then(Value::as_str).unwrap_or("unknown");
+                return Err(crate::session::SessionError::new(code, msg).into());
+            }
         }
     }
-    Ok(resp)
+    Ok(())
+}
+
+#[test]
+fn direct_send_surfaces_recipient_rejection() {
+    assert!(check_direct_send_response(&json!({"error_code":0,"data":{"msgId":"1"}})).is_ok());
+    for response in [
+        json!({"error_code":42,"error_message":"denied"}),
+        json!({"error_code":0,"data":{"error_code":"42","error_message":"denied"}}),
+    ] {
+        assert!(check_direct_send_response(&response).unwrap_err().to_string().contains("denied"));
+    }
 }
 
 /// Send a group text message: `POST {domains.group}/api/group/sendmsg?{common}`

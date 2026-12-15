@@ -5718,14 +5718,24 @@ impl ZaloGuiApp {
                     self.phone_lookup_error = Some(err);
                 }
                 GuiEvent::SendFailed {
-                    thread_id: _,
+                    thread_id,
                     text,
                     error,
                 } => {
-                    if self.input_message.is_empty() && !text.is_empty() {
-                        self.input_message = text;
+                    let current = self.threads.get(self.selected_thread_index)
+                        .is_some_and(|t| t.id == thread_id);
+                    if !text.is_empty() {
+                        if current && self.input_message.is_empty() {
+                            self.input_message = text;
+                        } else if !current && !self.draft_threads.contains(&thread_id)
+                            && self.threads.iter().any(|t| t.id == thread_id)
+                        {
+                            self.draft_threads.insert(thread_id.clone());
+                            self.draft_map.entry(thread_id).or_insert(text);
+                        }
                     }
                     self.status_msg = format!("Không gửi được: {error}");
+                    self.show_toast(self.mask_toast_if_locked("Không gửi được tin nhắn", self.status_msg.clone()));
                 }
                 GuiEvent::CallStateChanged(state) => {
                     if state == "free" {
