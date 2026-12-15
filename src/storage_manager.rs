@@ -259,6 +259,14 @@ pub fn write_unique_file_atomic(
     name: &str,
     bytes: &[u8],
 ) -> Result<(String, String), String> {
+    save_unique_stream(target_dir, name, bytes)
+}
+
+pub fn save_unique_stream(
+    target_dir: &Path,
+    name: &str,
+    mut source: impl std::io::Read,
+) -> Result<(String, String), String> {
     use std::io::Write;
 
     let target_dir = std::path::absolute(target_dir)
@@ -289,7 +297,7 @@ pub fn write_unique_file_atomic(
             .open(&dest_path)
         {
             Ok(mut file) => {
-                if let Err(e) = file.write_all(bytes).and_then(|()| file.flush()) {
+                if let Err(e) = std::io::copy(&mut source, &mut file).and_then(|_| file.flush()) {
                     drop(file);
                     let _ = std::fs::remove_file(&dest_path);
                     return Err(format!("Không thể ghi tập tin: {e}"));

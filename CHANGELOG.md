@@ -3,6 +3,11 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.26] - 2026-12-15
+
+- Reconcile replayed messages and existing duplicate cache entries when phone history and live delivery use different sender identifiers. Preserve separate messages with distinct server IDs.
+- Choose a download folder from Data Management or General Settings. Files, photos and videos use that destination, including cached videos. Default downloads follow relocated storage under Zalo Received Files. Custom folders are preserved and existing downloads stay in place.
+
 ## [1.1.25] - 2026-12-14
 
 ### Fixed

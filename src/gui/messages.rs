@@ -3721,7 +3721,7 @@ fn render_image_file_card(
                             .min_size(Vec2::new(98.0, 28.0)),
                         )
                         .on_hover_cursor(CursorIcon::PointingHand)
-                        .on_hover_text("Tải ảnh về máy (thư mục Downloads)");
+                        .on_hover_text("Tải ảnh về máy (thư mục đã chọn)");
                     if save_resp.clicked() {
                         if let Some(dl_url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
                             action = Some(BubbleAction::SaveMedia {
@@ -3785,7 +3785,7 @@ fn media_save_overlay(ui: &mut egui::Ui, media_rect: Rect, id: Id) -> bool {
     let resp = ui
         .interact(btn, id, Sense::click())
         .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text("Tải về máy (thư mục Downloads)");
+        .on_hover_text("Tải về máy (thư mục đã chọn)");
     let alpha = if resp.hovered() { 240 } else { 190 };
     ui.painter().circle_filled(
         btn.center(),
@@ -5777,7 +5777,7 @@ pub(super) enum BubbleAction {
         url: String,
         file_name: String,
     },
-    /// Save a photo or video into the OS user's Downloads folder.
+    /// Save a photo or video into the configured download folder.
     SaveMedia {
         url: String,
         file_name: String,
@@ -6394,7 +6394,7 @@ pub(super) fn bubble_context_menu(
                                 });
                                 close_menu = true;
                             }
-                            // Photos and videos go to the OS Downloads folder; other files keep
+                            // Photos and videos use the media worker; other files keep
                             // the configurable per-account download folder.
                             let is_media =
                                 matches!(kind, Some(AttachmentKind::Image | AttachmentKind::Video));

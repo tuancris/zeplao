@@ -2796,7 +2796,7 @@ impl ZaloGuiApp {
                                             ui.horizontal(|ui| {
                                                 ui.vertical(|ui| {
                                                     ui.label(
-                                                        RichText::new("Vị trí lưu trữ")
+                                                        RichText::new("Dữ liệu và bộ nhớ đệm")
                                                             .color(pal.text_secondary)
                                                             .size(12.2),
                                                     );
@@ -2825,6 +2825,19 @@ impl ZaloGuiApp {
                                             });
                                             ui.add_space(6.0);
 
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new("Thư mục tải xuống").color(pal.text_secondary).size(12.2));
+                                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                    if settings_btn_secondary(ui, "Chọn thư mục", pal).clicked() {
+                                                        pick_dl_dir = true;
+                                                    }
+                                                    if settings_btn_secondary(ui, "Mở thư mục", pal).clicked() {
+                                                        open_dl_dir = true;
+                                                    }
+                                                });
+                                            });
+                                            ui.label(RichText::new(&self.settings.download_dir).color(pal.text_primary).size(12.0));
+                                            ui.add_space(6.0);
                                             let bar_w = ui.available_width();
                                             let (bar_rect, _) = ui.allocate_exact_size(
                                                 Vec2::new(bar_w, 12.0),
@@ -5178,7 +5191,10 @@ impl ZaloGuiApp {
         }
         if open_dl_dir {
             let p = std::path::PathBuf::from(&self.settings.download_dir);
-            crate::storage_manager::open_in_file_manager(&p);
+            match std::fs::create_dir_all(&p) {
+                Ok(()) => { crate::storage_manager::open_in_file_manager(&p); }
+                Err(e) => self.show_toast(format!("Không thể mở thư mục: {e}")),
+            }
         }
         if pick_storage_root {
             super::messages::spawn_folder_pick(
@@ -5193,6 +5209,7 @@ impl ZaloGuiApp {
             match done {
                 FolderPickDone::Picked(FolderPickTarget::DownloadDir, dir_path) => {
                     self.settings.download_dir = dir_path.display().to_string();
+                    self.settings.download_dir_explicit = true;
                     self.settings.save();
                     self.show_toast(format!(
                         "Đã đổi thư mục lưu file: {}",
@@ -5201,7 +5218,7 @@ impl ZaloGuiApp {
                 }
                 FolderPickDone::Picked(FolderPickTarget::StorageRoot, _) => {}
                 FolderPickDone::Relocated(Ok(dir_path)) => {
-                    self.settings.storage_root = dir_path.display().to_string();
+                    self.settings.set_data_folder(&dir_path);
                     self.settings.save();
                     crate::storage_manager::trigger_scan();
                     self.show_toast(format!(
@@ -10847,7 +10864,7 @@ impl ZaloGuiApp {
                                     if ui
                                         .add(save_btn)
                                         .on_hover_cursor(CursorIcon::PointingHand)
-                                        .on_hover_text("Tải ảnh về máy (thư mục Downloads)")
+                                        .on_hover_text("Tải ảnh về máy (thư mục đã chọn)")
                                         .clicked()
                                     {
                                         self.save_media(
@@ -11423,26 +11440,20 @@ impl ZaloGuiApp {
                                 if ui
                                     .add(save_btn)
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Lưu video vào thư mục Downloads")
+                                    .on_hover_text("Lưu video vào thư mục đã chọn")
                                     .clicked()
                                 {
-                                    let download_dir = crate::account_manager::os_downloads_dir();
-                                    let _ = std::fs::create_dir_all(&download_dir);
-                                    let dest_name = if viewer.title.ends_with(".mp4") {
-                                        viewer.title.clone()
-                                    } else {
-                                        format!("zlite_video_{}.mp4", crate::login::unix_now())
-                                    };
-                                    let dest_path = download_dir.join(dest_name);
-
                                     if let Some(ref cp) = viewer.cached_path {
-                                        if std::fs::copy(cp, &dest_path).is_ok() {
-                                            self.show_toast(format!(
-                                                "Đã lưu video vào {}",
-                                                dest_path.display()
-                                            ));
-                                        } else {
-                                            self.show_toast("Lỗi khi lưu video vào máy");
+                                        let dir = std::path::Path::new(&self.settings.download_dir);
+                                        let name = super::worker::media_file_name(
+                                            &viewer.title, &viewer.url, "video/mp4", crate::login::unix_now(),
+                                        );
+                                        match std::fs::File::open(cp)
+                                            .map_err(|e| e.to_string())
+                                            .and_then(|src| crate::storage_manager::save_unique_stream(dir, &name, src))
+                                        {
+                                            Ok((_, path)) => self.show_toast(format!("Đã lưu video vào {path}")),
+                                            Err(e) => self.show_toast(format!("Không lưu được video: {e}")),
                                         }
                                     } else {
                                         self.save_media(viewer.url.clone(), viewer.title.clone());

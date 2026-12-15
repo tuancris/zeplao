@@ -280,3 +280,20 @@ fn distinct_wire_server_ids_survive_when_legacy_client_alias_collides() {
         assert_eq!(threads[0].messages.len(), 2);
     }
 }
+
+#[test]
+fn cached_sender_alias_and_repeated_live_delivery_collapse_once() {
+    let mut cached = message("123456789", "");
+    cached.is_outgoing = false;
+    cached.sender = "Old display name".into();
+    cached.wire_ref.sender = Some(json!("Old display name"));
+    let mut live = cached.clone();
+    live.wire_ref = WireMessageRef::from_raw(&json!({"uidFrom":"1234","msgId":"123456789"}));
+    let mut threads = vec![thread(vec![cached.clone(), live.clone(), live.clone(), cached])];
+    zalo_rust::chat::deduplicate_threads(&mut threads, None);
+    assert_eq!(threads[0].messages.len(), 1);
+    for _ in 0..4 {
+        merge_thread_into(&mut threads[0], thread(vec![live.clone()]), false);
+    }
+    assert_eq!(threads[0].messages.len(), 1);
+}

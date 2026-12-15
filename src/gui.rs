@@ -1357,6 +1357,8 @@ pub(crate) struct AppSettings {
     remember_login: bool,
     download_dir: String,
     #[serde(default)]
+    download_dir_explicit: bool,
+    #[serde(default)]
     pub(crate) storage_root: String,
     /// Mã ngôn ngữ đích cho dịch tin nhắn (vi/en/zh/ja/ko...). Mặc định vi.
     translate_target: String,
@@ -1464,6 +1466,7 @@ impl Default for AppSettings {
             close_to_tray: cfg!(windows),
             remember_login: true,
             download_dir: default_dl,
+            download_dir_explicit: false,
             storage_root: String::new(),
             translate_target: "vi".into(),
             show_birthday: "Không hiện".into(),
@@ -1532,7 +1535,40 @@ impl Default for AppSettings {
     }
 }
 
+#[test]
+fn downloads_follow_relocated_storage_unless_customized() {
+    let mut s = AppSettings::default();
+    let root = std::env::temp_dir().join("ZepLao test");
+    s.set_data_folder(&root);
+    assert_eq!(std::path::Path::new(&s.download_dir), root.join("Zalo Received Files"));
+    s.set_data_folder(&root.join("second"));
+    assert_eq!(std::path::Path::new(&s.download_dir), root.join("second/Zalo Received Files"));
+    s.download_dir = root.join("custom").display().to_string();
+    s.set_data_folder(&root);
+    assert_eq!(std::path::Path::new(&s.download_dir), root.join("custom"));
+    s.download_dir = AppSettings::default().download_dir;
+    s.download_dir_explicit = true;
+    let chosen = s.download_dir.clone();
+    s.set_data_folder(&root);
+    assert_eq!(s.download_dir, chosen);
+}
+
 impl AppSettings {
+    fn set_data_folder(&mut self, root: &std::path::Path) {
+        let old = std::path::Path::new(&self.storage_root).join("Zalo Received Files");
+        let default = Self::default().download_dir;
+        if self.download_dir.trim().is_empty() || (!self.download_dir_explicit
+            && (self.download_dir == default || std::path::Path::new(&self.download_dir) == old))
+        {
+            self.download_dir = if root.as_os_str().is_empty() {
+                default
+            } else {
+                root.join("Zalo Received Files").display().to_string()
+            };
+        }
+        self.storage_root = root.display().to_string();
+    }
+
     pub(crate) fn normalized_font_scale(&self) -> f32 {
         if self.font_scale.is_nan() || self.font_scale.is_infinite() || self.font_scale <= 0.0 {
             1.0
@@ -1598,6 +1634,7 @@ impl AppSettings {
             .and_then(|s| serde_json::from_str::<Self>(&s).ok())
             .unwrap_or_default();
         settings.normalize_muted_threads_at(crate::login::unix_now() as i64);
+        settings.set_data_folder(&std::path::PathBuf::from(&settings.storage_root));
         crate::storage_manager::set_storage_root(&settings.storage_root);
         settings
     }
@@ -3295,9 +3332,9 @@ impl ZaloGuiApp {
             self.show_toast("⏳ Đang tải, vui lòng chờ…");
             return;
         }
-        self.show_toast("⏳ Đang tải về thư mục Downloads…");
+        self.show_toast("⏳ Đang tải về thư mục đã chọn…");
         if let Some(tx) = WORKER_TX.get() {
-            let _ = tx.send(WorkerCmd::SaveMedia { url, file_name });
+            let _ = tx.send(WorkerCmd::SaveMedia { url, file_name, download_dir: self.settings.download_dir.clone() });
         }
     }
 
@@ -6355,11 +6392,9 @@ impl ZaloGuiApp {
                 },
                 GuiEvent::MediaSaved { url, result } => {
                     self.saving_media.remove(&url);
-                    // No file-manager pop-up here: Downloads is usually large and slow to open,
-                    // and the user stays in the chat; the toast carries the path instead.
                     match result {
-                        Ok((fname, path)) => self.show_toast_with_reveal(
-                            format!("✅ Đã lưu \"{fname}\" vào thư mục Downloads"),
+                        Ok((_, path)) => self.show_toast_with_reveal(
+                            format!("✅ Đã lưu vào {path}"),
                             path,
                         ),
                         Err(e) => self.show_toast(format!("⚠️ Lỗi tải về: {e}")),

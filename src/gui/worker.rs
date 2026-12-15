@@ -820,9 +820,9 @@ pub enum WorkerCmd {
         file_name: String,
         download_dir: String,
     },
-    /// Save a photo or video into the OS user's Downloads folder
-    /// ([`crate::account_manager::os_downloads_dir`]); answered with `GuiEvent::MediaSaved`.
+    /// Save media to the same destination as file attachments.
     SaveMedia {
+        download_dir: String,
         url: String,
         /// Display name or title; used as the file name when it looks like one.
         file_name: String,
@@ -5843,14 +5843,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 ctx_clone.request_repaint();
                             });
                         }
-                        WorkerCmd::SaveMedia { url, file_name } => {
+                        WorkerCmd::SaveMedia { url, file_name, download_dir } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
                                 let client = session_clone.lock().await.http.clone();
                                 let result =
-                                    save_media_to_downloads(&client, &url, &file_name).await;
+                                    save_media_to_downloads(&client, &url, &file_name, &download_dir).await;
                                 let _ = gui_tx_clone.send(GuiEvent::MediaSaved { url, result });
                                 ctx_clone.request_repaint();
                             });
@@ -6443,12 +6443,11 @@ async fn download_attachment_with_original_name(
     .map_err(|e| format!("Lỗi tác vụ lưu file: {e}"))?
 }
 
-/// Download a photo or video and save it straight into the OS Downloads folder (no
-/// per-account subfolder), so saved media sits where the user's other downloads are.
 async fn save_media_to_downloads(
     client: &reqwest::Client,
     url: &str,
     hint: &str,
+    download_dir: &str,
 ) -> Result<(String, String), String> {
     let resp = client
         .get(url)
@@ -6472,7 +6471,7 @@ async fn save_media_to_downloads(
     let uin = crate::account_manager::active_uin();
     let category = crate::storage_manager::MediaCategory::from_filename(&name);
     let media_dir = crate::storage_manager::ensure_media_category_dir(&uin, category);
-    let target_dir = crate::account_manager::os_downloads_dir();
+    let target_dir = std::path::PathBuf::from(download_dir);
     tokio::task::spawn_blocking(move || {
         let media_copy = media_dir.join(&name);
         if !media_copy.exists() {
@@ -6491,7 +6490,7 @@ const MEDIA_EXTENSIONS: [&str; 12] = [
 /// Pick a safe file name for saved media: the hint when it already carries a media extension,
 /// else the URL's last path segment, else `zalo_<ts>`; the extension comes from the
 /// `Content-Type` when neither source has one.
-fn media_file_name(hint: &str, url: &str, content_type: &str, ts: i64) -> String {
+pub(super) fn media_file_name(hint: &str, url: &str, content_type: &str, ts: i64) -> String {
     fn media_ext(name: &str) -> Option<&str> {
         let (stem, ext) = name.rsplit_once('.')?;
         (!stem.is_empty() && MEDIA_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))

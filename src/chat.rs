@@ -1422,11 +1422,21 @@ impl MessageIdentityIndex {
             let Some(rows) = self.rows.get(&key).filter(|rows| !rows.is_empty()) else {
                 continue;
             };
-            // A colliding identity is not evidence for selecting any particular row.
-            if rows.len() != 1 {
+            // A stale cache may already contain several representations of one ID.
+            // Never resolve an ambiguous pending send by its client ID.
+            let index = if rows.len() == 1 {
+                *rows.iter().next()?
+            } else if key.0 == 0 || key.0 == 3 {
+                *rows.iter().find(|&&i| {
+                    let m = &messages[i];
+                    m.is_outgoing == incoming.is_outgoing
+                        && m.wire_ref.sender == incoming.wire_ref.sender
+                        && m.wire_ref.server_id == incoming.wire_ref.server_id
+                        && m.ts == incoming.ts && m.text == incoming.text
+                })?
+            } else {
                 return None;
-            }
-            let index = *rows.iter().next()?;
+            };
             let existing = &messages[index];
             if existing.is_outgoing != incoming.is_outgoing {
                 return None;
@@ -1436,7 +1446,21 @@ impl MessageIdentityIndex {
                 wire_sender(incoming.wire_ref.sender.as_ref()),
             ) {
                 if a != b {
-                    return None;
+                    // Phone sync stores a global sender ID, or a legacy display
+                    // name. Live packets carry the numeric account ID.
+                    let numeric = |s: &str| s.parse::<u64>().is_ok();
+                    let alias = |s: &str, m: &ChatMessage| {
+                        crate::history_sync::is_sync_global_user_id(s)
+                            || (m.wire_ref.fields.is_empty() && s == m.sender && !numeric(s))
+                            || (s == "0" && m.is_outgoing)
+                    };
+                    if !matches!(key.0, 0 | 3) || existing.ts <= 0 || existing.ts != incoming.ts
+                        || existing.text != incoming.text
+                        || !((alias(&a, existing) && numeric(&b))
+                            || (alias(&b, incoming) && numeric(&a)))
+                    {
+                        return None;
+                    }
                 }
             }
             let is_recall = incoming.text.trim() == "[Tin nhắn đã thu hồi]"
@@ -1760,6 +1784,17 @@ pub fn deduplicate_threads(
             continue;
         }
         t.messages.retain(|m| m.text != "sendBubbleMessage");
+        // Rebuild a polluted cache through the same merge as live history,
+        // before duplicate IDs can make subsequent lookups ambiguous.
+        let mut seen = std::collections::HashSet::new();
+        if t.messages.iter().any(|m| {
+            (!m.id.is_empty() && m.id != "0" && !m.id.starts_with("out_")
+                && !seen.insert((0, m.id.clone())))
+                || server_message_id(m).is_some_and(|id| !seen.insert((1, id)))
+        }) {
+            let messages = std::mem::take(&mut t.messages);
+            merge_thread_into(&mut t, Thread { messages, ..Default::default() }, false);
+        }
         if let Some(newest) = t.messages.last() {
             if !newest.text.is_empty() && (t.preview.is_empty() || t.preview == "sendBubbleMessage")
             {
