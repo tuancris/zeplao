@@ -487,6 +487,25 @@ mod composer_mention_tests {
 pub(crate) type ThreadListCache = Option<(String, String, usize, u64, usize, Vec<usize>, std::time::Instant)>;
 
 impl ZaloGuiApp {
+    fn request_document(&mut self, msg_id: String, file_name: String, url: Option<String>) {
+        if self.doc_previews.contains_key(&msg_id) || self.doc_preview_loading.contains(&msg_id) {
+            return;
+        }
+        let Some(url) = url.filter(|url| !url.is_empty()) else {
+            self.doc_preview_errors.insert(msg_id, "Thiếu đường dẫn tập tin.".into());
+            return;
+        };
+        let sent = WORKER_TX.get().is_some_and(|tx| {
+            tx.send(WorkerCmd::FetchDocPreview { msg_id: msg_id.clone(), url, file_name }).is_ok()
+        });
+        if sent {
+            self.doc_preview_errors.remove(&msg_id);
+            self.doc_preview_loading.insert(msg_id);
+        } else {
+            self.doc_preview_errors.insert(msg_id, "Không thể tải tài liệu. Hãy thử lại.".into());
+        }
+    }
+
     /// Start loading the full-resolution texture the image viewer shows. Message bubbles and
     /// the media grid keep a 480 px copy; the `hd_` key keeps this one (and its disk cache) apart.
     pub(super) fn request_hd_texture(&mut self, full_url: &str) -> Option<String> {
@@ -7585,7 +7604,7 @@ impl ZaloGuiApp {
                                                         self.translate_pending.contains(
                                                             &crate::chat::translate_request_key(&thread_id, &msg.id),
                                                         ),
-                                                        self.doc_previews.get(&msg.id).map(|s| s.as_str()),
+                                                        self.doc_previews.get(&msg.id).map(|s| s.text.as_str()),
                                                         self.doc_preview_loading.contains(&msg.id),
                                                         self.doc_preview_errors.get(&msg.id).map(|s| s.as_str()),
                                                         self.voice_playback.as_ref().and_then(|p| p.status(&thread_id, &msg.id)),
@@ -8085,28 +8104,11 @@ impl ZaloGuiApp {
                                     self.mention_profile_sheet = Some(sheet);
                                 }
                                 BubbleAction::FetchDocPreview { url, file_name, msg_id } => {
-                                    // Chặn gửi trùng khi user bấm liên tục.
-                                    if self.doc_preview_loading.insert(msg_id.clone()) {
-                                        self.doc_preview_errors.remove(&msg_id);
-                                        self.show_toast(format!(
-                                            "⏳ Đang trích nội dung \"{file_name}\"…"
-                                        ));
-                                        if let Some(tx) = WORKER_TX.get() {
-                                            let _ = tx.send(WorkerCmd::FetchDocPreview {
-                                                msg_id,
-                                                url,
-                                                file_name,
-                                            });
-                                        } else {
-                                            self.doc_preview_loading.remove(&m.id);
-                                        }
-                                    }
+                                    self.request_document(msg_id, file_name, Some(url));
                                 }
                                 BubbleAction::OpenDocViewer { msg_id, file_name } => {
-                                    if let Some(text) = self.doc_previews.get(&msg_id).cloned() {
-                                        self.doc_viewer =
-                                            Some((msg_id, file_name, text));
-                                    }
+                                    self.doc_viewer = Some((msg_id.clone(), file_name.clone()));
+                                    self.request_document(msg_id, file_name, m.link_url.clone());
                                 }
                                 BubbleAction::PlayVoice { url, msg_id } => {
                                     self.toggle_voice_playback(&thread_id, msg_id, url);

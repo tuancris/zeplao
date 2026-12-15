@@ -8870,19 +8870,14 @@ impl ZaloGuiApp {
     }
 
     pub(super) fn render_doc_viewer_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
-        let Some((msg_id, file_name, text)) = self.doc_viewer.clone() else {
+        let Some((msg_id, file_name)) = self.doc_viewer.clone() else {
             return;
         };
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.doc_viewer = None;
             return;
         }
-        let ext = file_name
-            .rsplit('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let is_sheet = crate::doc_preview::is_spreadsheet_ext(&ext);
+        let preview = self.doc_previews.get(&msg_id).cloned();
         let search_id = egui::Id::new("doc_viewer_search").with(&msg_id);
         let sheet_id = egui::Id::new("doc_viewer_sheet").with(&msg_id);
         let mut query = ctx
@@ -8891,11 +8886,6 @@ impl ZaloGuiApp {
         let mut active_sheet = ctx
             .data(|d| d.get_temp::<usize>(sheet_id))
             .unwrap_or(0);
-
-        let sheets = is_sheet.then(|| crate::doc_preview::parse_sheets_from_text(&text, &ext));
-        if let Some(ref s) = sheets {
-            active_sheet = active_sheet.min(s.len().saturating_sub(1));
-        }
 
         let mut open = true;
         let mut close = false;
@@ -8915,10 +8905,49 @@ impl ZaloGuiApp {
                     .inner_margin(Margin::symmetric(16.0, 12.0)),
             )
             .show(ctx, |ui| {
+                let Some(preview) = preview else {
+                    if let Some(err) = self.doc_preview_errors.get(&msg_id) {
+                        ui.colored_label(pal.danger_text, err);
+                        ui.label("Đóng cửa sổ và nhấn Mở để thử lại hoặc chọn Lưu về máy.");
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label("Đang tải và đọc tài liệu…");
+                        });
+                    }
+                    return;
+                };
+                let text = &preview.text;
+                let sheets = if crate::doc_preview::is_spreadsheet_ext(&preview.source.1) {
+                    if !preview.started.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        let target = preview.clone();
+                        let ctx = ctx.clone();
+                        std::thread::spawn(move || {
+                            let (bytes, ext) = &target.source;
+                            let result = std::panic::catch_unwind(|| crate::doc_preview::full_sheets(bytes, ext))
+                                .unwrap_or_else(|_| Err("Không đọc được bảng tính.".into()));
+                            let _ = target.sheets.set(result);
+                            ctx.request_repaint();
+                        });
+                    }
+                    match preview.sheets.get() {
+                        Some(Ok(sheets)) => Some(sheets),
+                        Some(Err(err)) => { ui.colored_label(pal.danger_text, err); return; }
+                        None => { ui.spinner(); ui.label("Đang đọc toàn bộ bảng tính…"); return; }
+                    }
+                } else { None };
+                if ui.button("Mở trong trình duyệt").clicked() {
+                    if let Err(err) = super::browser_doc::open(preview.clone(), file_name.clone()) {
+                        self.show_toast(err);
+                    }
+                }
+                if let Some(s) = sheets {
+                    active_sheet = active_sheet.min(s.len().saturating_sub(1));
+                }
                 ui.horizontal(|ui| {
                     let meta = if let Some(ref s) = sheets {
-                        let rows = s.get(active_sheet).map(|sh| sh.rows.len()).unwrap_or(0);
-                        format!("{} sheet · {} dòng · {} ký tự", s.len(), rows, text.chars().count())
+                        let (rows, cols) = s.get(active_sheet).map(|sh| (sh.rows, sh.cols)).unwrap_or_default();
+                        format!("{} sheet · {rows} dòng · {cols} cột", s.len())
                     } else {
                         format!("{} dòng · {} ký tự", text.lines().count(), text.chars().count())
                     };
@@ -8927,15 +8956,22 @@ impl ZaloGuiApp {
                         if ui
                             .add(
                                 egui::Button::new(
-                                    RichText::new("Sao chép").size(12.5).color(pal.primary),
+                                    RichText::new(if sheets.is_some() { "Sao chép sheet" } else { "Sao chép" }).size(12.5).color(pal.primary),
                                 )
                                 .min_size(Vec2::new(88.0, 28.0)),
                             )
                             .on_hover_cursor(CursorIcon::PointingHand)
                             .clicked()
                         {
-                            ui.ctx().copy_text(text.clone());
-                            self.show_toast("Đã sao chép nội dung xem trước.");
+                            if let Some(sheet) = sheets.and_then(|s| s.get(active_sheet)) {
+                                match sheet.copy_text() {
+                                    Ok(data) => { ui.ctx().copy_text(data); self.show_toast("Đã sao chép sheet hiện tại."); }
+                                    Err(err) => self.show_toast(err),
+                                }
+                            } else {
+                                ui.ctx().copy_text(text.clone());
+                                self.show_toast("Đã sao chép nội dung xem trước.");
+                            }
                         }
                         if !query.is_empty()
                             && ui
@@ -8985,81 +9021,54 @@ impl ZaloGuiApp {
 
                 if let Some(ref s) = sheets {
                     if let Some(sheet) = s.get(active_sheet) {
-                        let col_count = sheet
-                            .rows
-                            .iter()
-                            .map(|r| r.len())
-                            .max()
-                            .unwrap_or(0)
-                            .min(crate::doc_preview::MAX_SHEET_COLS);
-                        let matched: Vec<(usize, &Vec<String>)> = sheet
-                            .rows
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, row)| {
-                                q_lower.is_empty()
-                                    || row
-                                        .iter()
-                                        .any(|c| c.to_ascii_lowercase().contains(&q_lower))
-                            })
-                            .collect();
-
-                        egui::ScrollArea::both()
-                            .max_height(body_max_h)
-                            .auto_shrink([false; 2])
-                            .show(ui, |ui| {
-                                if matched.is_empty() {
-                                    ui.label(
-                                        RichText::new("Không có dòng nào khớp từ khoá.")
-                                            .size(12.5)
-                                            .color(pal.text_muted),
-                                    );
-                                    return;
-                                }
-                                egui::Grid::new(("doc_sheet_grid", &msg_id, active_sheet))
-                                    .striped(true)
-                                    .spacing([12.0, 4.0])
-                                    .show(ui, |ui| {
-                                        ui.label(
-                                            RichText::new("#")
-                                                .size(11.5)
-                                                .strong()
-                                                .color(pal.text_muted),
-                                        );
-                                        for col in 0..col_count {
-                                            ui.label(
-                                                RichText::new(Self::excel_col_label(col))
-                                                    .size(11.5)
-                                                    .strong()
-                                                    .color(pal.primary),
-                                            );
+                        let cache = sheet_id.with(("matches", active_sheet));
+                        let matches = (!q_lower.is_empty()).then(|| {
+                            let old = ctx.data(|d| d.get_temp::<(String, std::sync::Arc<Vec<usize>>)>(cache));
+                            if let Some((_, rows)) = old.filter(|x| x.0 == q_lower) {
+                                return rows;
+                            }
+                            let rows = std::sync::Arc::new(sheet.matching(&query));
+                            ctx.data_mut(|d| d.insert_temp(cache, (q_lower.clone(), rows.clone())));
+                            rows
+                        });
+                        let count = matches.as_ref().map_or(sheet.rows, |v| v.len());
+                        if count == 0 {
+                            ui.label(if sheet.rows == 0 { "Sheet trống." } else { "Không có dòng nào khớp từ khoá." });
+                        } else {
+                            const W: f32 = 148.0;
+                            const H: f32 = 25.0;
+                            const INDEX: f32 = 68.0;
+                            egui::ScrollArea::both()
+                                .id_salt((sheet_id, active_sheet, &q_lower))
+                                .max_height(body_max_h)
+                                .auto_shrink([false; 2])
+                                .show_viewport(ui, |ui, view| {
+                                    let origin = ui.cursor().min;
+                                    let width = INDEX + sheet.cols as f32 * W;
+                                    ui.set_min_size(Vec2::new(width, (count + 1) as f32 * H));
+                                    let first = ((view.left() - INDEX) / W) as usize;
+                                    let end = ((view.right() / W) as usize + 1).min(sheet.cols);
+                                    for i in (view.top() / H) as usize..((view.bottom() / H) as usize + 1).min(count + 1) {
+                                        let y = origin.y + i as f32 * H;
+                                        let row = if i == 0 { 0 } else { matches.as_ref().map_or(i - 1, |m| m[i - 1]) };
+                                        if i % 2 == 0 {
+                                            ui.painter().rect_filled(egui::Rect::from_min_size(egui::pos2(origin.x,y), Vec2::new(width,H)), 0.0, pal.primary.gamma_multiply(0.06));
                                         }
-                                        ui.end_row();
-
-                                        for (row_idx, row) in matched {
-                                            ui.label(
-                                                RichText::new((row_idx + 1).to_string())
-                                                    .size(11.5)
-                                                    .color(pal.text_muted),
-                                            );
-                                            for col in 0..col_count {
-                                                let cell = row
-                                                    .get(col)
-                                                    .map(String::as_str)
-                                                    .unwrap_or("");
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(cell)
-                                                            .size(12.5)
-                                                            .color(pal.text_primary),
-                                                    )
-                                                    .selectable(true),
-                                                );
-                                            }
-                                            ui.end_row();
+                                        if view.left() < INDEX {
+                                            ui.painter().text(egui::pos2(origin.x + 5.0,y+H/2.0), egui::Align2::LEFT_CENTER,
+                                                if i == 0 { "#".into() } else { (row+1).to_string() }, egui::FontId::proportional(12.0), pal.text_muted);
                                         }
-                                    });
-                            });
+                                        for col in first..end {
+                                            let rect = egui::Rect::from_min_size(egui::pos2(origin.x+INDEX+W*col as f32,y),Vec2::new(W-6.0,H));
+                                            let label = if i == 0 { RichText::new(Self::excel_col_label(col)).strong().color(pal.primary) }
+                                                else { RichText::new(sheet.cell(row,col)).color(pal.text_primary) };
+                                            ui.push_id((i,col), |ui| {
+                                                ui.put(rect, egui::Label::new(label.size(12.5)).truncate().selectable(true));
+                                            });
+                                        }
+                                    }
+                                });
+                        }
                     } else {
                         ui.label(
                             RichText::new("Bảng tính không có dữ liệu.")
@@ -9075,7 +9084,7 @@ impl ZaloGuiApp {
                             if q_lower.is_empty() {
                                 ui.add(
                                     egui::Label::new(
-                                        RichText::new(&text).size(13.0).color(pal.text_primary),
+                                        RichText::new(text).size(13.0).color(pal.text_primary),
                                     )
                                     .wrap()
                                     .selectable(true),

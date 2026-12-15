@@ -1353,6 +1353,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
     #[cfg(windows)]
     start_settings_writer(&gui_tx);
 
+    let preview_http = session.http.clone();
     let session = std::sync::Arc::new(tokio::sync::Mutex::new(session));
     let poll_state =
         std::sync::Arc::new(tokio::sync::Mutex::new(crate::chat::PollState::default()));
@@ -5860,11 +5861,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             url,
                             file_name,
                         } => {
-                            let session_clone = session.clone();
+                            let client = preview_http.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
-                                let client = { session_clone.lock().await.clone().http };
                                 let res = download_preview_bytes(&client, &url).await;
                                 match res {
                                     Ok(bytes) => {
@@ -5875,15 +5875,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             .to_ascii_lowercase();
                                         // Extract trên blocking thread (zip/pdf CPU-bound).
                                         let extracted = tokio::task::spawn_blocking(move || {
-                                            crate::doc_preview::extract_text(&bytes, &ext)
+                                            let text = crate::doc_preview::extract_text(&bytes, &ext);
+                                            let text = match text {
+                                                Ok(text) => text,
+                                                Err(_) if crate::doc_preview::is_spreadsheet_ext(&ext) => "Mở bảng tính để xem dữ liệu.".into(),
+                                                Err(_) if ext == "pdf" && bytes.starts_with(b"%PDF-") => "Mở trong trình duyệt để xem PDF này.".into(),
+                                                Err(err) => return Err(err),
+                                            };
+                                            Ok((text, (bytes, ext)))
                                         })
                                         .await
                                         .map_err(|e| format!("Lỗi tác vụ trích text: {e}"))
                                         .and_then(|r| r);
                                         match extracted {
-                                            Ok(text) => {
+                                            Ok((text, source)) => {
                                                 let _ = gui_tx_clone.send(
-                                                    GuiEvent::DocPreviewReady { msg_id, text },
+                                                    GuiEvent::DocPreviewReady { msg_id, source, text },
                                                 );
                                             }
                                             Err(err) => {

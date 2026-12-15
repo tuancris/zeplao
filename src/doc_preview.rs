@@ -5,14 +5,14 @@
 
 use std::io::{Cursor, Read};
 
-/// Max preview text kept in memory / shown in the full viewer.
+/// Text cap for inline previews and non-spreadsheet documents.
 pub const MAX_PREVIEW_CHARS: usize = 20_000;
 /// Max download size for a preview fetch (10 MiB).
 pub const MAX_PREVIEW_BYTES: usize = 10 * 1024 * 1024;
-/// Max spreadsheet rows extracted per sheet.
+/// Inline snippet limits only. The full viewer reads the original bytes.
 const MAX_SHEET_ROWS: usize = 100;
 /// Max spreadsheet columns extracted per row.
-pub const MAX_SHEET_COLS: usize = 30;
+const MAX_SHEET_COLS: usize = 30;
 /// Header marker wrapping each worksheet section inside extracted spreadsheet text.
 const SHEET_HEADER_PREFIX: &str = "=== [Sheet: ";
 const SHEET_HEADER_SUFFIX: &str = "] ===";
@@ -279,7 +279,7 @@ fn collect_structured_xml_text(xml: &str) -> String {
     normalize_multiline(&out)
 }
 
-fn extract_docx(bytes: &[u8]) -> Result<String, String> {
+pub(crate) fn extract_docx(bytes: &[u8]) -> Result<String, String> {
     let xml = read_zip_entry(bytes, "word/document.xml")?;
     Ok(collect_structured_xml_text(&xml))
 }
@@ -483,6 +483,67 @@ where
     Ok(sections.join("\n\n"))
 }
 
+// Stream only the cells needed for the preview. Avoid allocating a dense
+// Range for thousands of rows that the viewer will never display.
+fn preview_xlsx(wb: &mut calamine::Xlsx<Cursor<&[u8]>>) -> Result<String, String> {
+    use calamine::Reader;
+    let mut output = String::new();
+    for name in wb.sheet_names() {
+        let mut reader = wb.worksheet_cells_reader(&name).map_err(|e| e.to_string())?;
+        let mut first = None;
+        let mut rows = Vec::<Vec<String>>::new();
+        while let Some(cell) = reader.next_cell().map_err(|e| e.to_string())? {
+            let (r, c) = cell.get_position();
+            let value = cell.get_value();
+            if matches!(value, calamine::DataRef::Empty) {
+                continue;
+            }
+            let start = *first.get_or_insert(r);
+            let row = r.saturating_sub(start) as usize;
+            if row >= MAX_SHEET_ROWS {
+                break;
+            }
+            let col = c as usize;
+            if col >= MAX_SHEET_COLS {
+                continue;
+            }
+            if rows.len() <= row {
+                rows.resize_with(row + 1, Vec::new);
+            }
+            let cells = &mut rows[row];
+            if cells.len() <= col {
+                cells.resize_with(col + 1, String::new);
+            }
+            cells[col] = format_calamine_cell(&value.clone().into());
+        }
+        let mut header = true;
+        for mut cells in rows {
+            while cells.last().is_some_and(|v| v.trim().is_empty()) {
+                cells.pop();
+            }
+            if cells.is_empty() {
+                continue;
+            }
+            if header {
+                if !output.is_empty() {
+                    output.push_str("\n\n");
+                }
+                output.push_str(&format!("{SHEET_HEADER_PREFIX}{name}{SHEET_HEADER_SUFFIX}"));
+                header = false;
+            }
+            output.push('\n');
+            output.push_str(&cells.join("\t"));
+        }
+        if output.chars().count() > MAX_PREVIEW_CHARS {
+            break;
+        }
+    }
+    if output.is_empty() {
+        return Err("Không có dữ liệu trong bảng tính.".into());
+    }
+    Ok(output)
+}
+
 fn extract_spreadsheet(bytes: &[u8], ext: &str) -> Result<String, String> {
     use calamine::{Ods, Xls, Xlsb, Xlsx, open_workbook_auto_from_rs, open_workbook_from_rs};
     let res = match ext {
@@ -497,7 +558,7 @@ fn extract_spreadsheet(bytes: &[u8], ext: &str) -> Result<String, String> {
             .and_then(|mut w| render_calamine_workbook(&mut w)),
         _ => open_workbook_from_rs::<Xlsx<_>, _>(Cursor::new(bytes))
             .map_err(|e| e.to_string())
-            .and_then(|mut w| render_calamine_workbook(&mut w)),
+            .and_then(|mut w| preview_xlsx(&mut w)),
     };
     if res.is_ok() {
         return res;
@@ -982,4 +1043,179 @@ fn strip_rtf(s: &str) -> String {
         }
     }
     collapsed.trim().to_string()
+}
+/// Full viewer data. Empty cells cost no storage, even at the far edge of a sheet.
+#[derive(Default, serde::Serialize)]
+pub struct FullSheet {
+    pub name: String,
+    pub rows: usize,
+    pub cols: usize,
+    cells: Vec<(u32, u32, String)>,
+}
+impl FullSheet {
+    fn push(&mut self, r: u32, c: u32, value: String, budget: &mut usize) -> Result<(), String> {
+        if value.is_empty() {
+            return Ok(());
+        }
+        *budget = budget
+            .checked_sub(48 + value.capacity())
+            .ok_or("Bảng tính quá lớn để mở trong ứng dụng. Hãy lưu về máy.")?;
+        self.rows = self.rows.max(r as usize + 1);
+        self.cols = self.cols.max(c as usize + 1);
+        self.cells.push((r, c, value));
+        Ok(())
+    }
+    pub fn cell(&self, r: usize, c: usize) -> &str {
+        self.cells
+            .binary_search_by_key(&(r as u32, c as u32), |x| (x.0, x.1))
+            .map(|i| self.cells[i].2.as_str())
+            .unwrap_or("")
+    }
+    pub fn matching(&self, q: &str) -> Vec<usize> {
+        let q = q.to_lowercase();
+        let mut rows = Vec::new();
+        for (r, _, v) in &self.cells {
+            let idx = *r as usize;
+            if rows.last() != Some(&idx) && v.to_lowercase().contains(&q) {
+                rows.push(idx)
+            }
+        }
+        rows
+    }
+    pub fn copy_text(&self) -> Result<String, String> {
+        let mut out = String::new();
+        let (mut row, mut col) = (0, 0);
+        for (r, c, v) in &self.cells {
+            if row != *r {
+                out.extend(std::iter::repeat_n('\n', (*r - row) as usize));
+                row = *r;
+                col = 0;
+            }
+            out.extend(std::iter::repeat_n('\t', c.saturating_sub(col) as usize));
+            col = c + 1;
+            out.push_str(v);
+            if out.len() > 64 * 1024 * 1024 {
+                return Err("Bảng quá lớn để sao chép.".into());
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn full_value(value: &calamine::Data) -> String {
+    match value {
+        calamine::Data::String(s) => s.clone(),
+        other => format_calamine_cell(other),
+    }
+}
+
+pub fn full_sheets(bytes: &[u8], ext: &str) -> Result<Vec<FullSheet>, String> {
+    use calamine::{Reader, Sheets, open_workbook_auto_from_rs};
+    let mut budget = 128 * 1024 * 1024;
+    let mut sheets = Vec::new();
+    if matches!(ext, "csv" | "tsv") {
+        let text = decode_lossy(bytes);
+        let mut reader = csv::ReaderBuilder::new()
+            .has_headers(false)
+            .flexible(true)
+            .delimiter(if ext == "csv" { b',' } else { b'\t' })
+            .from_reader(text.as_bytes());
+        let mut sheet = FullSheet {
+            name: ext.to_uppercase(),
+            ..Default::default()
+        };
+        for (r, record) in reader.records().enumerate() {
+            for (c, v) in record.map_err(|e| e.to_string())?.iter().enumerate() {
+                sheet.push(r as u32, c as u32, v.into(), &mut budget)?;
+            }
+        }
+        return Ok(vec![sheet]);
+    }
+    let mut book = open_workbook_auto_from_rs(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    for name in book.sheet_names() {
+        let mut sheet = FullSheet {
+            name,
+            ..Default::default()
+        };
+        if let Sheets::Xlsx(wb) = &mut book {
+            let mut stream = wb
+                .worksheet_cells_reader(&sheet.name)
+                .map_err(|e| e.to_string())?;
+            while let Some(cell) = stream.next_cell().map_err(|e| e.to_string())? {
+                let (r, c) = cell.get_position();
+                if r >= 1048576 || c >= 16384 {
+                    return Err("Địa chỉ ô Excel không hợp lệ.".into());
+                }
+                if !matches!(cell.get_value(), calamine::DataRef::Empty) {
+                    sheet.push(
+                        r,
+                        c,
+                        match cell.get_value() {
+                            calamine::DataRef::SharedString(s) => (*s).to_owned(),
+                            calamine::DataRef::String(s) => s.clone(),
+                            v => format_calamine_cell(&v.clone().into()),
+                        },
+                        &mut budget,
+                    )?;
+                }
+            }
+        } else {
+            let range = book
+                .worksheet_range(&sheet.name)
+                .map_err(|e| e.to_string())?;
+            let (top, left) = range.start().unwrap_or_default();
+            for (r, c, value) in range.used_cells() {
+                sheet.push(
+                    top + r as u32,
+                    left + c as u32,
+                    full_value(value),
+                    &mut budget,
+                )?;
+            }
+        }
+        sheet.cells.sort_by_key(|x| (x.0, x.1));
+        sheets.push(sheet);
+    }
+    Ok(sheets)
+}
+
+#[cfg(test)]
+mod full_sheet_tests {
+    use super::*;
+
+    #[test]
+    fn full_excel_preserves_sparse_addresses_and_later_sheets() {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        let mut add = |name: &str, xml: &str| {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(xml.as_bytes()).unwrap();
+        };
+        add("_rels/.rels", r#"<Relationships><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#);
+        add("xl/_rels/workbook.xml.rels", r#"<Relationships><Relationship Id="r1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="r2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>"#);
+        add("xl/workbook.xml",r#"<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="First" sheetId="1" r:id="r1"/><sheet name="Last" sheetId="2" r:id="r2"/></sheets></workbook>"#);
+        let mut xml = String::from("<worksheet><sheetData>");
+        for i in 1..=1200 {
+            xml.push_str(&format!(r#"<row r="{i}"><c r="A{i}" t="inlineStr"><is><t>long data beyond text cap</t></is></c></row>"#));
+        }
+        xml.push_str(r#"<row r="1301"><c r="CW1301"><v>4567</v></c></row></sheetData></worksheet>"#);
+        add("xl/worksheets/sheet1.xml", &xml);
+        add("xl/worksheets/sheet2.xml", r#"<worksheet><sheetData><row r="3"><c r="C3"><v>222</v></c></row></sheetData></worksheet>"#);
+        let bytes = zip.finish().unwrap().into_inner();
+        let sheets = full_sheets(&bytes, "xlsx").unwrap();
+        let first = &sheets[0];
+        assert_eq!((first.rows, first.cols), (1301, 101));
+        assert_eq!(first.cell(1300, 100), "4567");
+        assert_eq!(first.cell(1299, 100), "");
+        assert_eq!(first.matching("4567"), [1300]);
+        assert!(first.copy_text().unwrap().ends_with(&format!("{}4567", "\t".repeat(100))));
+        assert_eq!(sheets[1].cell(2,2), "222");
+    }
+
+    #[test]
+    fn csv_keeps_multiline_cells_and_all_rows() {
+        let csv = "1,\"a,b\nc\"\n".repeat(1200);
+        let sheets = full_sheets(csv.as_bytes(), "csv").unwrap();
+        assert_eq!(sheets[0].cell(1199,1), "a,b\nc");
+    }
 }

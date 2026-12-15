@@ -28,6 +28,7 @@ mod color_emoji;
 mod file_manager;
 pub(crate) mod messages;
 mod modals;
+mod browser_doc;
 mod poll_card;
 mod reactions_dialog;
 mod stickers;
@@ -1012,6 +1013,7 @@ pub enum GuiEvent {
     /// Worker đã tải + trích text xem trước tài liệu (session-only).
     DocPreviewReady {
         msg_id: String,
+        source: (Vec<u8>, String),
         text: String,
     },
     /// Worker báo lỗi xem trước tài liệu (quá lớn / định dạng cũ / lỗi mạng).
@@ -2187,7 +2189,7 @@ pub struct ZaloGuiApp {
     /// Group poll cards (session-only), keyed by poll id.
     polls: HashMap<String, PollCardState>,
     /// Xem trước tài liệu (session-only): msg_id → text đã trích.
-    doc_previews: HashMap<String, String>,
+    doc_previews: HashMap<String, std::sync::Arc<DocumentPreview>>,
     /// msg_id đang tải xem trước (tránh gửi trùng mỗi frame).
     doc_preview_loading: HashSet<String>,
     /// Media URLs being saved to Downloads, so repeated clicks do not save duplicates.
@@ -2195,7 +2197,7 @@ pub struct ZaloGuiApp {
     /// msg_id xem trước lỗi (msg_id → message): hiện lỗi + cho thử lại.
     doc_preview_errors: HashMap<String, String>,
     /// Popup xem đầy đủ text tài liệu (msg_id, file_name, text).
-    doc_viewer: Option<(String, String, String)>,
+    doc_viewer: Option<(String, String)>,
     user_online_map: HashMap<String, (bool, String)>,
     allow_quit: bool,
     #[cfg(windows)]
@@ -6400,10 +6402,18 @@ impl ZaloGuiApp {
                         Err(e) => self.show_toast(format!("⚠️ Lỗi tải về: {e}")),
                     }
                 }
-                GuiEvent::DocPreviewReady { msg_id, text } => {
+                GuiEvent::DocPreviewReady { msg_id, source, text } => {
                     self.doc_preview_loading.remove(&msg_id);
                     self.doc_preview_errors.remove(&msg_id);
-                    self.doc_previews.insert(msg_id, text);
+                    if self.doc_previews.len() >= 6 {
+                        let current = self.doc_viewer.as_ref().map(|x| &x.0);
+                        if let Some(old) = self.doc_previews.keys().find(|k| Some(*k) != current).cloned() {
+                            self.doc_previews.remove(&old);
+                        }
+                    }
+                    self.doc_previews.insert(msg_id, std::sync::Arc::new(DocumentPreview {
+                        text, source, started: Default::default(), sheets: Default::default(),
+                    }));
                 }
                 GuiEvent::DocPreviewFailed { msg_id, err } => {
                     self.doc_preview_loading.remove(&msg_id);
@@ -8900,4 +8910,11 @@ pub fn windows_close_action(quit: bool, close_to_tray: bool, active_call: bool) 
     } else {
         WindowsCloseAction::Park
     }
+}
+
+struct DocumentPreview {
+    text: String,
+    source: (Vec<u8>, String),
+    started: std::sync::atomic::AtomicBool,
+    sheets: std::sync::OnceLock<Result<Vec<crate::doc_preview::FullSheet>, String>>,
 }

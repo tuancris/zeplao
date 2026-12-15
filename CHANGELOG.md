@@ -3,6 +3,11 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.28] - 2026-12-15
+
+- Open supported attachments directly in ZepLao. Preview Excel files faster and browse full sheets with virtual scrolling, search and copy.
+- Open a private, local browser view from the document window and download the original file. PDF uses the browser viewer, Word shows extracted text and spreadsheets show cell values.
+
 ## [1.1.27] - 2026-12-15
 
 - Reconcile incoming messages stored under a legacy client ID with live packets carrying both IDs, including when reopening cached conversations. Keep distinct server messages separate.

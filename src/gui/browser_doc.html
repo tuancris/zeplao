@@ -1,0 +1,60 @@
+﻿<!doctype html>
+<html lang="vi"><meta charset="utf-8"><title>ZepLao</title>
+<style>
+body{margin:0;display:flex;flex-direction:column;height:100vh;background:#eef2f7;color:#182c43;font:15px system-ui}
+header{display:flex;align-items:center;gap:16px;padding:12px 20px;background:white;border-bottom:1px solid #d6dfea}
+strong{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;flex:1}
+a{background:#0669db;color:white;text-decoration:none;padding:9px 18px;border-radius:8px;white-space:nowrap}
+main,iframe{flex:1;overflow:auto;border:0;position:relative}
+pre{margin:24px auto;padding:5%;max-width:760px;background:white;white-space:pre-wrap;overflow-wrap:anywhere;font:17px/1.65 system-ui}
+section{position:relative;background:white}
+i{position:absolute;box-sizing:border-box;width:160px;height:30px;padding:4px 8px;border:solid #dce3ed;border-width:0 1px 1px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font:14px system-ui}
+select{max-width:32%;padding:7px}
+</style>
+<header><strong></strong><select hidden></select><a>Tải xuống</a></header>
+<main></main>
+<script>
+const [filename,ext,text,sheets,encoded]=__DATA__;
+const el=s=>document.querySelector(s), main=el('main'), link=el('a'), tabs=el('select');
+document.title=el('strong').textContent=link.download=filename;
+const bytes=Uint8Array.from(atob(encoded),c=>c.charCodeAt(0));
+link.href=URL.createObjectURL(new Blob([bytes],{type:ext==='pdf'?'application/pdf':'application/octet-stream'}));
+if(ext==='pdf' && navigator.pdfViewerEnabled!==false){
+  const frame=document.createElement('iframe');
+  frame.src=link.href;
+  main.replaceWith(frame);
+}else if(sheets?.length){
+  tabs.hidden=false;
+  sheets.forEach(s=>tabs.add(new Option(s.name)));
+  const grid=document.createElement('section');
+  main.append(grid);
+  function draw(){
+    const {rows,cols,cells}=sheets[tabs.selectedIndex];
+    const height=Math.min(16000000,rows*30);
+    grid.style.height=height+'px';
+    grid.style.width=cols*160+'px';
+    const y=main.scrollTop,x=main.scrollLeft;
+    const first=Math.floor(y/30*Math.max(1,(rows*30-main.clientHeight)/Math.max(1,height-main.clientHeight)));
+    const left=Math.floor(x/160);
+    const frag=document.createDocumentFragment();
+    let lo=0,hi=cells.length;
+    while(lo<hi){const mid=(lo+hi)>>1;if(cells[mid][0]<first)lo=mid+1;else hi=mid}
+    for(let r=first;r<Math.min(rows,first+main.clientHeight/30+2);r++){
+      for(let c=left;c<Math.min(cols,left+main.clientWidth/160+2);c++){
+        while(lo<cells.length && (cells[lo][0]<r || cells[lo][0]===r && cells[lo][1]<c))lo++;
+        const cell=document.createElement('i');
+        cell.style.top=((r-first)*30+(height===rows*30?first*30:y))+'px';
+        cell.style.left=c*160+'px';
+        if(cells[lo]?.[0]===r && cells[lo][1]===c)cell.title=cell.textContent=cells[lo][2];
+        frag.append(cell);
+      }
+    }
+    grid.replaceChildren(frag);
+  }
+  tabs.onchange=()=>{main.scrollTo(0,0);draw()};
+  main.onscroll=window.onresize=draw;
+  draw();
+}else{
+  const block=document.createElement('pre'); block.textContent=text; main.append(block);
+}
+</script></html>
