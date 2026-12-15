@@ -3,6 +3,10 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.27] - 2026-12-15
+
+- Reconcile incoming messages stored under a legacy client ID with live packets carrying both IDs, including when reopening cached conversations. Keep distinct server messages separate.
+
 ## [1.1.26] - 2026-12-15
 
 - Reconcile replayed messages and existing duplicate cache entries when phone history and live delivery use different sender identifiers. Preserve separate messages with distinct server IDs.

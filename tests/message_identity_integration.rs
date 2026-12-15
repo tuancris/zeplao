@@ -297,3 +297,25 @@ fn cached_sender_alias_and_repeated_live_delivery_collapse_once() {
     }
     assert_eq!(threads[0].messages.len(), 1);
 }
+
+#[test]
+fn incoming_bare_client_and_live_server_reconcile_in_either_order() {
+    let mut bare = message("1793425679999", "");
+    bare.is_outgoing = false;
+    let mut live = bare.clone();
+    live.id = "8590000000001".into();
+    live.wire_ref = WireMessageRef::from_raw(&json!({"uidFrom":"1234","msgId":live.id,"cliMsgId":bare.id}));
+    for pair in [[bare.clone(),live.clone()], [live.clone(),bare.clone()]] {
+        let mut threads = vec![thread(pair.to_vec())];
+        zalo_rust::chat::deduplicate_threads(&mut threads, None);
+        for _ in 0..5 {
+            merge_thread_into(&mut threads[0], thread(pair.to_vec()), false);
+        }
+        assert_eq!(threads[0].messages.len(), 1);
+        let mut other = live.clone();
+        other.id = "8590000000002".into();
+        other.wire_ref = WireMessageRef::from_raw(&json!({"uidFrom":"1234","msgId":other.id,"cliMsgId":bare.id}));
+        merge_thread_into(&mut threads[0], thread(vec![other]), false);
+        assert_eq!(threads[0].messages.len(), 2);
+    }
+}

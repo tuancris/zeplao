@@ -1418,6 +1418,44 @@ impl MessageIdentityIndex {
     }
 
     fn find(&self, messages: &[ChatMessage], incoming: &ChatMessage) -> Option<usize> {
+        self.find_exact(messages, incoming).or_else(|| {
+            // Legacy history can store just cliMsgId. Require a packet
+            // explicitly linking it to the server ID, in either order.
+            if incoming.is_outgoing || incoming.ts <= 0 {
+                return None;
+            }
+            let key = match wire_identity(incoming.wire_ref.client_id.as_ref()) {
+                Some(client) => (3, client),
+                None => (2, incoming.id.clone()),
+            };
+            let rows = self.rows.get(&key)?;
+            if rows.len() != 1 {
+                return None;
+            }
+            let idx = *rows.iter().next()?;
+            let old = &messages[idx];
+            if old.is_outgoing || old.ts != incoming.ts || old.text != incoming.text {
+                return None;
+            }
+            let (bare, live) = if key.0 == 3 { (old, incoming) } else { (incoming, old) };
+            if wire_identity(bare.wire_ref.server_id.as_ref()).is_some()
+                || wire_identity(live.wire_ref.server_id.as_ref()).is_none()
+                || wire_identity(live.wire_ref.client_id.as_ref()).as_deref() != Some(bare.id.as_str())
+                || bare.id.parse::<u64>().ok()? == 0
+            {
+                return None;
+            }
+            if let (Some(a), Some(b)) = (wire_sender(bare.wire_ref.sender.as_ref()),
+                                         wire_sender(live.wire_ref.sender.as_ref())) {
+                if a != b && a.parse::<u64>().is_ok() && b.parse::<u64>().is_ok() {
+                    return None;
+                }
+            }
+            Some(idx)
+        })
+    }
+
+    fn find_exact(&self, messages: &[ChatMessage], incoming: &ChatMessage) -> Option<usize> {
         for key in Self::keys(incoming) {
             let Some(rows) = self.rows.get(&key).filter(|rows| !rows.is_empty()) else {
                 continue;
@@ -1787,7 +1825,18 @@ pub fn deduplicate_threads(
         // Rebuild a polluted cache through the same merge as live history,
         // before duplicate IDs can make subsequent lookups ambiguous.
         let mut seen = std::collections::HashSet::new();
+        let mut bare = std::collections::HashSet::new();
+        let mut clients = std::collections::HashSet::new();
         if t.messages.iter().any(|m| {
+            if !m.is_outgoing {
+                if let Some(client) = wire_identity(m.wire_ref.client_id.as_ref()) {
+                    if bare.contains(&client) { return true; }
+                    clients.insert(client);
+                } else if m.wire_ref.server_id.is_none() {
+                    if clients.contains(&m.id) { return true; }
+                    bare.insert(m.id.clone());
+                }
+            }
             (!m.id.is_empty() && m.id != "0" && !m.id.starts_with("out_")
                 && !seen.insert((0, m.id.clone())))
                 || server_message_id(m).is_some_and(|id| !seen.insert((1, id)))
