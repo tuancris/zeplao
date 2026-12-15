@@ -5127,6 +5127,7 @@ impl ZaloGuiApp {
                                                     ));
                                                     if let Some(tx) = WORKER_TX.get() {
                                                         let _ = tx.send(WorkerCmd::DownloadFile {
+                                                            open_after: false,
                                                             url: furl.clone(),
                                                             file_name: fname.clone(),
                                                             download_dir: self
@@ -8067,12 +8068,13 @@ impl ZaloGuiApp {
                                         });
                                     }
                                 }
-                                BubbleAction::DownloadFile { url, file_name } => {
+                                BubbleAction::DownloadFile { url, file_name, open_after } => {
                                     self.show_toast(format!(
                                         "⏳ Đang tải tập tin \"{file_name}\"…"
                                     ));
                                     if let Some(tx) = WORKER_TX.get() {
                                         let _ = tx.send(WorkerCmd::DownloadFile {
+                                            open_after,
                                             url,
                                             file_name,
                                             download_dir: self.settings.download_dir.clone(),

@@ -3,6 +3,11 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.29] - 2026-12-15
+
+- Open downloads the attachment to your configured folder and launches the saved document in its default desktop app. Save remains download-only. In-chat preview and the full viewer are still available via Preview.
+- Unsupported file types are saved without launching automatically.
+
 ## [1.1.28] - 2026-12-15
 
 - Open supported attachments directly in ZepLao. Preview Excel files faster and browse full sheets with virtual scrolling, search and copy.

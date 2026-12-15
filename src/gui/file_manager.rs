@@ -2,6 +2,89 @@ use std::path::Path;
 
 use anyhow::{anyhow, ensure, Context, Result};
 
+fn can_launch(path: &Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    matches!(
+        ext.as_str(),
+        "pdf"
+            | "doc"
+            | "docx"
+            | "xls"
+            | "xlsx"
+            | "xlsm"
+            | "xlsb"
+            | "ppt"
+            | "pptx"
+            | "odt"
+            | "ods"
+            | "odp"
+            | "csv"
+            | "tsv"
+            | "rtf"
+            | "txt"
+            | "md"
+            | "log"
+            | "json"
+            | "png"
+            | "jpg"
+            | "jpeg"
+            | "webp"
+            | "gif"
+            | "mp3"
+            | "mp4"
+            | "wav"
+            | "mov"
+            | "zip"
+            | "rar"
+            | "7z"
+    )
+}
+
+pub(super) fn open_download(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute() && path.is_file(),
+        "Không tìm thấy tệp vừa tải"
+    );
+    ensure!(can_launch(path), "Định dạng này chỉ hỗ trợ lưu về máy");
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Com::{
+            CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED,
+        };
+        // Preserve Office Protected View for documents downloaded from the internet.
+        let mut zone = path.as_os_str().to_owned();
+        zone.push(":Zone.Identifier");
+        std::fs::write(zone, b"[ZoneTransfer]\r\nZoneId=3\r\n")?;
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let result = open_default(path);
+        CoUninitialize();
+        result
+    }
+    #[cfg(target_os = "macos")]
+    open_default(path)
+}
+
+#[test]
+fn launch_checks_the_final_extension() {
+    for name in ["Bảng giá (1).XLSX", "a.pdf", "a.docx"] {
+        assert!(can_launch(Path::new(name)));
+    }
+    for name in [
+        "a.xlsx.exe",
+        "a.pdf.lnk",
+        "a.cmd",
+        "a.command",
+        "a.app",
+        "a",
+    ] {
+        assert!(!can_launch(Path::new(name)));
+    }
+}
+
 pub(super) fn reveal(path: &Path) -> Result<()> {
     #[cfg(windows)]
     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
@@ -16,7 +99,7 @@ pub(super) fn reveal(path: &Path) -> Result<()> {
     let result = if path.is_file() && select_file(path).is_ok() {
         Ok(())
     } else {
-        open_folder(parent).with_context(|| format!("could not open {}", parent.display()))
+        open_default(parent).with_context(|| format!("could not open {}", parent.display()))
     };
     #[cfg(windows)]
     unsafe {
@@ -56,7 +139,7 @@ fn select_file(path: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn open_folder(path: &Path) -> Result<()> {
+fn open_default(path: &Path) -> Result<()> {
     use windows::core::{w, PCWSTR};
     use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 
@@ -93,11 +176,11 @@ fn select_file(path: &Path) -> Result<()> {
 }
 
 #[cfg(target_os = "macos")]
-fn open_folder(path: &Path) -> Result<()> {
+fn open_default(path: &Path) -> Result<()> {
     let status = std::process::Command::new("/usr/bin/open")
         .arg(path)
         .status()?;
-    ensure!(status.success(), "Finder folder open failed: {status}");
+    ensure!(status.success(), "Open failed: {status}");
     Ok(())
 }
 

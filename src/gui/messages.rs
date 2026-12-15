@@ -4156,7 +4156,7 @@ pub(super) fn previewable_ext(file_name: &str) -> bool {
 }
 
 #[test]
-fn open_document_uses_viewer_before_during_and_after_preview() {
+fn open_document_downloads_and_launches_before_during_and_after_preview() {
     let msg = ChatMessage {
         id: "doc-1".into(),
         link_url: Some("https://example.invalid/renewmedia".into()),
@@ -4167,31 +4167,33 @@ fn open_document_uses_viewer_before_during_and_after_preview() {
         ("report.pdf", AttachmentKind::Pdf),
         ("report.docx", AttachmentKind::Word),
     ] {
-        for (preview, loading) in [(None, false), (None, true), (Some("content"), false)] {
-            let ctx = egui::Context::default();
-            let mut action = None;
-            let pos = egui::pos2(35.0, 72.0);
-            for pressed in [None, Some(true), Some(false)] {
-                let mut input = egui::RawInput::default();
-                input.events.push(egui::Event::PointerMoved(pos));
-                if let Some(pressed) = pressed {
-                    input.events.push(egui::Event::PointerButton {
-                        pos, pressed, button: egui::PointerButton::Primary,
-                        modifiers: Default::default(),
+        for (x, open_after) in [(35.0, true), (120.0, false)] {
+            for (preview, loading) in [(None, false), (None, true), (Some("content"), false)] {
+                let ctx = egui::Context::default();
+                let mut action = None;
+                let pos = egui::pos2(x, 72.0);
+                for pressed in [None, Some(true), Some(false)] {
+                    let mut input = egui::RawInput::default();
+                    input.events.push(egui::Event::PointerMoved(pos));
+                    if let Some(pressed) = pressed {
+                        input.events.push(egui::Event::PointerButton {
+                            pos, pressed, button: egui::PointerButton::Primary,
+                            modifiers: Default::default(),
+                        });
+                    }
+                    let _ = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            action = render_doc_card(
+                                ui, &msg, kind, file, Color32::WHITE, &ThemePalette::dark(),
+                                preview, loading, None,
+                            );
+                        });
                     });
                 }
-                let _ = ctx.run(input, |ctx| {
-                    egui::CentralPanel::default().show(ctx, |ui| {
-                        action = render_doc_card(
-                            ui, &msg, kind, file, Color32::WHITE, &ThemePalette::dark(),
-                            preview, loading, None,
-                        );
-                    });
-                });
+                assert!(action == Some(BubbleAction::DownloadFile {
+                    url: msg.link_url.clone().unwrap(), file_name: file.into(), open_after,
+                }));
             }
-            assert!(action == Some(BubbleAction::OpenDocViewer {
-                msg_id: msg.id.clone(), file_name: file.into(),
-            }));
         }
     }
 }
@@ -4295,26 +4297,14 @@ fn render_doc_card(
                 .min_size(Vec2::new(64.0, 28.0)),
             )
             .on_hover_cursor(CursorIcon::PointingHand)
-            .on_hover_text(if previewable_ext(file_name) {
-                "Mở trong ZepLao"
-            } else {
-                "Mở bằng ứng dụng mặc định / trình duyệt"
-            });
+            .on_hover_text("Tải về thư mục đã chọn và mở bằng ứng dụng mặc định");
         if open_resp.clicked() {
-            if previewable_ext(file_name) {
-                action = Some(BubbleAction::OpenDocViewer {
-                    msg_id: msg.id.clone(),
+            if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+                action = Some(BubbleAction::DownloadFile {
+                    open_after: true,
+                    url: url.to_string(),
                     file_name: file_name.to_string(),
                 });
-            } else if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
-                if !url.to_ascii_lowercase().contains("/renewmedia") {
-                    let _ = open_external_url(url);
-                } else {
-                    action = Some(BubbleAction::DownloadFile {
-                        url: url.to_string(),
-                        file_name: file_name.to_string(),
-                    });
-                }
             }
         }
         let save_resp = ui
@@ -4334,6 +4324,7 @@ fn render_doc_card(
         if save_resp.clicked() {
             if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
                 action = Some(BubbleAction::DownloadFile {
+                    open_after: false,
                     url: url.to_string(),
                     file_name: file_name.to_string(),
                 });
@@ -5824,6 +5815,7 @@ pub(super) enum BubbleAction {
         thumb_key: Option<String>,
     },
     DownloadFile {
+        open_after: bool,
         url: String,
         file_name: String,
     },
@@ -6462,6 +6454,7 @@ pub(super) fn bubble_context_menu(
                                 .clicked()
                             {
                                 action = Some(BubbleAction::DownloadFile {
+                                    open_after: false,
                                     url: url.to_string(),
                                     file_name: resolved_name,
                                 });

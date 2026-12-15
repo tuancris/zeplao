@@ -1004,7 +1004,7 @@ pub enum GuiEvent {
         error: Option<String>,
     },
     ProxyUpdated(Result<Option<String>, String>),
-    FileDownloaded(Result<(String, String), String>),
+    FileDownloaded(Result<(String, String), String>, Option<String>),
     /// Answer to `WorkerCmd::SaveMedia`; `result` is `(file_name, full_path)`.
     MediaSaved {
         url: String,
@@ -6377,12 +6377,15 @@ impl ZaloGuiApp {
                         self.show_toast(msg);
                     }
                 },
-                GuiEvent::FileDownloaded(res) => match res {
+                GuiEvent::FileDownloaded(res, open_error) => match res {
                     Ok((fname, path)) => {
                         // The toast's "Mở thư mục" button reveals the file on demand (#102)
                         // instead of popping the file manager up after every download.
                         self.show_toast_with_reveal(
-                            format!("✅ Đã lưu tập tin \"{fname}\" tại {path}"),
+                            match open_error {
+                                Some(e) => format!("Đã lưu {fname} nhưng không thể mở tự động: {e}"),
+                                None => format!("✅ Đã lưu tập tin {fname} tại {path}"),
+                            },
                             path,
                         );
                     }

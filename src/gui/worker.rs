@@ -816,6 +816,7 @@ pub enum WorkerCmd {
         updates: std::sync::mpsc::Sender<Result<super::VoiceStatus, String>>,
     },
     DownloadFile {
+        open_after: bool,
         url: String,
         file_name: String,
         download_dir: String,
@@ -5817,6 +5818,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             ));
                         }
                         WorkerCmd::DownloadFile {
+                            open_after,
                             url,
                             file_name,
                             download_dir,
@@ -5840,7 +5842,17 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     &uin,
                                 )
                                 .await;
-                                let _ = gui_tx_clone.send(GuiEvent::FileDownloaded(res));
+                                let mut open_error = None;
+                                if let (true, Ok((_, path))) = (open_after, &res) {
+                                    let path = std::path::PathBuf::from(path);
+                                    open_error = tokio::task::spawn_blocking(move || {
+                                        #[cfg(any(windows, target_os = "macos"))]
+                                        return file_manager::open_download(&path).map_err(|e| e.to_string());
+                                        #[cfg(not(any(windows, target_os = "macos")))]
+                                        Err("Nền tảng chưa hỗ trợ".to_owned())
+                                    }).await.unwrap_or_else(|e| Err(e.to_string())).err();
+                                }
+                                let _ = gui_tx_clone.send(GuiEvent::FileDownloaded(res, open_error));
                                 ctx_clone.request_repaint();
                             });
                         }
