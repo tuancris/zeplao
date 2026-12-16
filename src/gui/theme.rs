@@ -170,7 +170,12 @@ impl ThemePalette {
         visuals.faint_bg_color = self.bg_hover;
         visuals.override_text_color = Some(self.text_primary);
         visuals.widgets.noninteractive.weak_bg_fill = self.bg_app;
-        visuals.selection.bg_fill = self.bg_selected;
+        // In dark mode bg_selected is also the outgoing bubble background.
+        visuals.selection.bg_fill = if self.is_dark {
+            Color32::from_rgb(24, 105, 192)
+        } else {
+            self.bg_selected
+        };
         visuals.selection.stroke = Stroke::new(1.5_f32, self.primary);
 
         let r = Rounding::same(8.0);
@@ -1863,4 +1868,22 @@ pub(super) fn context_menu_divider(ui: &mut egui::Ui, pal: &ThemePalette) {
         [Pos2::new(rect.left() + 6.0, y), Pos2::new(rect.right() - 6.0, y)],
         Stroke::new(1.0_f32, pal.border),
     );
+}
+
+#[test]
+fn chat_selection_contrast() {
+    let ctx = egui::Context::default();
+    let dark = ThemePalette::dark();
+    dark.apply_to_ctx_with_anim(&ctx, false, 1.0);
+    let highlight = ctx.style().visuals.selection.bg_fill;
+    for (bg, text) in [
+        (dark.bubble_out_bg, dark.bubble_out_text),
+        (dark.bubble_in_bg, dark.bubble_in_text),
+    ] {
+        assert!(contrast_ratio(highlight, bg) >= 2.3);
+        assert!(contrast_ratio(highlight, text) >= 4.5);
+    }
+    let light = ThemePalette::light();
+    light.apply_to_ctx_with_anim(&ctx, false, 1.0);
+    assert_eq!(ctx.style().visuals.selection.bg_fill, light.bg_selected);
 }

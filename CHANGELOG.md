@@ -3,6 +3,10 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.31] - 2026-12-16
+
+- Highlight selected text in blue in dark mode so the selection is visible in both sent and received messages.
+
 ## [1.1.30] - 2026-12-15
 
 - Start a direct chat from a group member name, a profile, a mention or a phone lookup, even before the first message. Recipient privacy settings still apply. Switch back to Messages and preserve the previous draft.
