@@ -901,6 +901,7 @@ pub struct SidebarPresentation {
     pub members: Vec<SidebarMember>,
     /// Server totalMember only; never inferred from message senders or avatar samples.
     pub member_count: Option<u64>,
+    pub member_list_locked: bool,
     pub last_message_ts: i64,
     pub last_message_id: String,
     pub last_sender: String,
@@ -1046,23 +1047,9 @@ impl Thread {
 
     /// Parse only group roster metadata observed in the original getmg-v2 consumer.
     pub fn apply_group_sidebar_metadata(&mut self, info: &Value) {
-        if let Some(count) = info
-            .get("totalMember")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok()))
-        {
-            self.presentation.member_count = Some(count);
-        }
-        let mut ids = Vec::new();
-        if let Some(list) = info.get("memVerList").and_then(Value::as_array) {
-            for item in list.iter().filter_map(Value::as_str) {
-                let id = item.split('_').next().unwrap_or_default();
-                if !id.is_empty() && !ids.iter().any(|s| s == id) {
-                    ids.push(id.to_owned());
-                }
-            }
-        } else if let Some(map) = info.get("memberVerMap").and_then(Value::as_object) {
-            ids.extend(map.keys().cloned());
-        }
+        let summary = RosterSummary::parse(info);
+        summary.apply(&mut self.presentation);
+        let mut ids = visible_member_ids(info);
         let mut leaders = Vec::new();
         if let Some(creator) = pick_str(info, &["creatorId"]) {
             leaders.push(creator);
@@ -7184,6 +7171,82 @@ fn format_multi_group_avatar(
     Some(format!("multi:{tot};{}", slots.join(";")))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RosterSummary {
+    total: Option<u64>,
+    locked: bool,
+}
+
+impl RosterSummary {
+    pub(crate) fn parse(info: &Value) -> Self {
+        let lock = info.pointer("/setting/lockViewMember");
+        Self {
+            total: info.get("totalMember").and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse().ok())),
+            locked: lock.is_some_and(|v| v == true || v == 1 || v == "1"),
+        }
+    }
+
+    pub(crate) fn apply(self, p: &mut SidebarPresentation) -> bool {
+        let changed = self.total.is_some() && self.total != p.member_count
+            || self.locked != p.member_list_locked;
+        p.member_count = self.total.or(p.member_count);
+        p.member_list_locked = self.locked;
+        changed
+    }
+}
+
+pub(crate) fn visible_member_ids(info: &Value) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Vec::new();
+    let mut push = |id: &str| {
+        let uid = id.split('_').next().unwrap_or_default().trim();
+        if !uid.is_empty() && seen.insert(uid.to_owned()) {
+            ids.push(uid.to_owned());
+        }
+    };
+    for item in info["memVerList"].as_array().into_iter().flatten() {
+        if let Some(id) = item.as_str() {
+            push(id);
+        }
+    }
+    if !RosterSummary::parse(info).locked {
+        if let Some(map) = info["memberVerMap"].as_object() {
+            for id in map.keys() {
+                push(id);
+            }
+        }
+        for item in info["memberIds"].as_array().into_iter().flatten() {
+            if let Some(id) = item.as_str() {
+                push(id);
+            } else if let Some(id) = item.as_u64() {
+                push(&id.to_string());
+            }
+        }
+    }
+    ids
+}
+
+#[test]
+fn roster_total_survives_restricted_view_and_unlock() {
+    let mut p = SidebarPresentation::default();
+    let mut info = json!({"totalMember":825,"setting":{"lockViewMember":1},
+        "memVerList":["1_a","2_b","3_c"]});
+    assert!(RosterSummary::parse(&info).apply(&mut p));
+    assert_eq!(p.member_count, Some(825));
+    assert!(p.member_list_locked);
+    assert_eq!(visible_member_ids(&info).len(), 3);
+    info["setting"]["lockViewMember"] = json!(0);
+    info["totalMember"] = json!("824");
+    info["memVerList"] = json!((1..=822).map(|n| format!("{n}_v")).collect::<Vec<_>>());
+    info["memberVerMap"] = json!({"822":1,"823":1});
+    info["memberIds"] = json!([824,"824"]);
+    assert!(RosterSummary::parse(&info).apply(&mut p));
+    assert_eq!(p.member_count, Some(824));
+    assert!(!p.member_list_locked);
+    assert_eq!(visible_member_ids(&info).len(), 824);
+    assert!(!RosterSummary::parse(&info).apply(&mut p));
+}
+
 fn group_posting_restricted(info: &Value, uid: &str) -> Option<bool> {
     let locked = match info.pointer("/setting/lockSendMsg")? {
         Value::Bool(locked) => *locked,
@@ -7216,7 +7279,7 @@ fn group_posting_restricted(info: &Value, uid: &str) -> Option<bool> {
 pub(crate) async fn fetch_group_posting_restriction(
     s: &Session,
     group_id: &str,
-) -> Result<Option<bool>> {
+) -> Result<Option<(bool, RosterSummary)>> {
     let Some(login) = &s.login else {
         return Ok(None);
     };
@@ -7224,7 +7287,7 @@ pub(crate) async fn fetch_group_posting_restriction(
     let (profiles, _) = fetch_group_profiles(s, &ids).await?;
     Ok(profiles
         .get(&ids[0])
-        .and_then(|info| group_posting_restricted(info, &login.uin)))
+        .and_then(|info| Some((group_posting_restricted(info, &login.uin)?, RosterSummary::parse(info)))))
 }
 
 #[cfg(test)]

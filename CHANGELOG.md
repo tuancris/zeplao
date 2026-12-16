@@ -3,6 +3,10 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.32] - 2026-12-16
+
+- Show the total group size even when Zalo limits which members you can see. Refresh the list when visibility changes and update the count when members leave.
+
 ## [1.1.31] - 2026-12-16
 
 - Highlight selected text in blue in dark mode so the selection is visible in both sent and received messages.

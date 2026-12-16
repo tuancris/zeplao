@@ -820,6 +820,7 @@ pub enum GuiEvent {
         generation: u64,
     },
     GroupPostingRestrictionLoaded {
+        roster: crate::chat::RosterSummary,
         requested_at: std::time::Instant,
         restricted: bool,
     },
@@ -829,6 +830,8 @@ pub enum GuiEvent {
         senders: HashMap<String, crate::history_sync::HistorySender>,
     },
     GroupMembersLoaded {
+        roster: Option<crate::chat::RosterSummary>,
+        account_epoch: u64,
         group_id: String,
         members: Vec<crate::chat::SidebarMember>,
     },
@@ -5618,6 +5621,7 @@ impl ZaloGuiApp {
                     }
                 }
                 GuiEvent::GroupPostingRestrictionLoaded {
+                    roster,
                     requested_at,
                     restricted,
                 } => {
@@ -5630,7 +5634,12 @@ impl ZaloGuiApp {
                         if let Some(thread) = self.threads.iter_mut().find(|thread| {
                             thread.is_group && thread.id == refresh.group_id
                         }) {
-                            if thread.presentation.posting_restricted != Some(restricted) {
+                            let changed = roster.apply(&mut thread.presentation);
+                            if changed && !self.fetching_group_members.contains(&thread.id) {
+                                self.group_members_map.remove(&thread.id);
+                                thread.presentation.members.clear();
+                            }
+                            if changed || thread.presentation.posting_restricted != Some(restricted) {
                                 thread.presentation.posting_restricted = Some(restricted);
                                 self.persist_threads_async();
                             }
@@ -5651,8 +5660,15 @@ impl ZaloGuiApp {
                         }
                     }
                 }
-                GuiEvent::GroupMembersLoaded { group_id, members } => {
+                GuiEvent::GroupMembersLoaded { group_id, members, roster, account_epoch } => {
+                    if account_epoch != crate::account_manager::account_epoch() {
+                        continue;
+                    }
                     self.fetching_group_members.remove(&group_id);
+                    let Some(roster) = roster else {
+                        self.group_members_map.entry(group_id).or_default();
+                        continue;
+                    };
                     for m in &members {
                         if let Some(ref ava_url) = m.avatar {
                             if ava_url.starts_with("http")
@@ -5672,9 +5688,10 @@ impl ZaloGuiApp {
                     }
                     if let Some(t) = self.threads.iter_mut().find(|th| th.id == group_id) {
                         t.presentation.members = members.clone();
-                        t.presentation.member_count = Some(members.len() as u64);
+                        roster.apply(&mut t.presentation);
                     }
                     self.group_members_map.insert(group_id, members);
+                    self.persist_threads_async();
                 }
                 GuiEvent::FriendStatusChecked {
                     user_id,

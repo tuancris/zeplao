@@ -3838,6 +3838,9 @@ impl ZaloGuiApp {
                                         .map(|t| t.presentation.members.clone())
                                 })
                                 .unwrap_or_default();
+                            let roster = self.threads.get(self.selected_thread_index).map(|t| &t.presentation);
+                            let total = roster.and_then(|p| p.member_count);
+                            let locked = roster.is_some_and(|p| p.member_list_locked);
                             let is_fetching = self.fetching_group_members.contains(d_id);
                             let sec_mem_id = Id::new(("drw_sec_members", d_id.as_str()));
                             let mut sec_mem_open: bool =
@@ -3909,16 +3912,24 @@ impl ZaloGuiApp {
                                             );
                                             ui.add_space(6.0);
                                             ui.label(
-                                                RichText::new(format!(
-                                                    "{} thành viên",
-                                                    group_members.len()
-                                                ))
+                                                RichText::new(total.map(|n| format!("{n} thành viên"))
+                                                    .unwrap_or_else(|| format!("Đang hiển thị {} người", group_members.len())))
                                                 .size(12.5)
                                                 .color(pal.text_primary),
                                             );
                                         });
                                     ui.add_space(8.0);
 
+                                    if !is_fetching && total.is_some_and(|n| n > group_members.len() as u64) {
+                                        let n = group_members.len();
+                                        let note = if locked {
+                                            format!("Nhóm giới hạn danh sách. Bạn có thể xem {n} người.")
+                                        } else {
+                                            format!("Đã tải {n} người. Nhấn ↻ để tải lại danh sách.")
+                                        };
+                                        ui.label(RichText::new(note).size(11.5).color(pal.text_secondary));
+                                        ui.add_space(5.0);
+                                    }
                                     if is_fetching && group_members.is_empty() {
                                         ui.horizontal(|ui| {
                                             ui.spinner();
@@ -6051,9 +6062,8 @@ impl ZaloGuiApp {
                                                 let who = self.typing_map.get(&thread_id).map(|(w, _)| w.as_str()).unwrap_or("Đang");
                                                 (format!("✍ {who} đang soạn thảo…"), pal.primary)
                                             } else if is_group {
-                                                let m_cnt = self.group_members_map.get(&thread_id)
-                                                    .map(|m| m.len())
-                                                    .or(self.threads.get(self.selected_thread_index).and_then(|t| t.presentation.member_count).map(|c| c as usize))
+                                                let m_cnt = self.threads.get(self.selected_thread_index)
+                                                    .and_then(|t| t.presentation.member_count)
                                                     .unwrap_or(0);
                                                 let txt = if m_cnt > 0 {
                                                     format!("👥 {m_cnt} thành viên")

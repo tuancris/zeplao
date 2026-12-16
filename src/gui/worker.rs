@@ -5518,10 +5518,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         crate::chat::fetch_group_posting_restriction(&s, &group_id),
                                     )
                                     .await;
-                                    if let Ok(Ok(Some(restricted))) = result {
+                                    if let Ok(Ok(Some((restricted, roster)))) = result {
                                         let _ = gui_tx.send(GuiEvent::GroupPostingRestrictionLoaded {
                                             requested_at,
                                             restricted,
+                                            roster,
                                         });
                                     }
                                 });
@@ -5566,17 +5567,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let s = session_clone.lock().await.clone();
                                 if let Ok((info_map, _)) = crate::chat::fetch_group_profiles(&s, &[group_id.clone()]).await {
                                     if let Some(info) = info_map.get(&group_id) {
-                                        let mut member_uids: Vec<String> = Vec::new();
-                                        if let Some(arr) = info.get("memVerList").and_then(serde_json::Value::as_array) {
-                                            for item in arr {
-                                                if let Some(s_val) = item.as_str() {
-                                                    let uid = s_val.split('_').next().unwrap_or("").trim();
-                                                    if !uid.is_empty() && !member_uids.contains(&uid.to_string()) {
-                                                        member_uids.push(uid.to_string());
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        let mut member_uids = crate::chat::visible_member_ids(info);
                                         let creator_id = crate::chat::pick_str(info, &["creatorId"]).unwrap_or_default();
                                         if !creator_id.is_empty() && !member_uids.contains(&creator_id) {
                                             member_uids.insert(0, creator_id.clone());
@@ -5634,6 +5625,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                             });
                                         }
                                         let _ = gui_tx_clone.send(GuiEvent::GroupMembersLoaded {
+                                            roster: Some(crate::chat::RosterSummary::parse(info)),
+                                            account_epoch,
                                             group_id,
                                             members,
                                         });
@@ -5642,6 +5635,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                 }
                                 let _ = gui_tx_clone.send(GuiEvent::GroupMembersLoaded {
+                                    roster: None,
+                                    account_epoch,
                                     group_id,
                                     members: Vec::new(),
                                 });
