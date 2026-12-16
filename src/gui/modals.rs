@@ -11021,6 +11021,7 @@ impl ZaloGuiApp {
         let Some(thread) = self.threads.get(self.selected_thread_index) else {
             return Vec::new();
         };
+        let mut seen = std::collections::HashSet::new();
         thread
             .messages
             .iter()
@@ -11037,6 +11038,7 @@ impl ZaloGuiApp {
                     time: m.time.clone(),
                 })
             })
+            .filter(|photo| seen.insert(photo.full_url.clone()))
             .collect()
     }
 
@@ -12285,12 +12287,10 @@ impl ZaloGuiApp {
             return;
         }
         self.feed_loading_timeline = true;
-        let (friend_uids, shared_media_by_uid) =
-            collect_friend_shared_media_from_threads(&self.threads, &self.user_uin);
+        let friend_uids = timeline_profile_ids(&self.threads, &self.user_uin);
         if let Some(tx) = WORKER_TX.get() {
             let _ = tx.send(WorkerCmd::FetchTimelineFeed {
                 friend_uids,
-                shared_media_by_uid,
             });
         }
     }
@@ -12558,7 +12558,7 @@ impl ZaloGuiApp {
                         ui.spacing_mut().item_spacing.x = 8.0;
                         for (tab, icon, title) in [
                             (FeedModalTab::Profile, lucide::GLOBE, "Nhật Ký"),
-                            (FeedModalTab::Avatars, lucide::IMAGE, "Kho Ảnh Cá Nhân"),
+                            (FeedModalTab::Avatars, lucide::IMAGE, "Ảnh đại diện của tôi"),
                             (
                                 FeedModalTab::Packet50001,
                                 lucide::FILE_TEXT,
@@ -12787,18 +12787,14 @@ impl ZaloGuiApp {
                 ui.set_width(col_w - 32.0);
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(format!(
-                            "{}  Dòng thời gian Nhật ký ({} bài đăng)",
-                            lucide::GLOBE,
-                            self.feed_items.len()
-                        ))
+                        RichText::new(format!("{}  Nhật ký trên máy", lucide::GLOBE))
                         .size(13.2)
                         .color(pal.text_primary)
                         .strong(),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let btn = egui::Button::new(
-                            RichText::new(format!("{}  Kho ảnh cá nhân", lucide::IMAGE))
+                            RichText::new(format!("{}  Ảnh đại diện của tôi", lucide::IMAGE))
                                 .size(12.0)
                                 .color(pal.text_primary),
                         )
@@ -12830,7 +12826,7 @@ impl ZaloGuiApp {
 
         if self.feed_loading_timeline && self.feed_items.is_empty() {
             ui.label(
-                RichText::new("Đang đồng bộ Nhật ký & bài đăng của bạn bè…")
+                RichText::new("Đang đọc Nhật ký trên máy…")
                     .size(13.5)
                     .color(pal.text_secondary),
             );
@@ -12861,23 +12857,7 @@ impl ZaloGuiApp {
                 &self.group_members_map,
             );
             if !target_filter.is_empty() && item_uid != target_filter {
-                let matches_name = self
-                    .feed_profile
-                    .as_ref()
-                    .map(|p| {
-                        let p_uid = crate::feed::clean_feed_uid(&p.uid);
-                        p_uid == target_filter
-                            && (p.display_name
-                                .trim()
-                                .eq_ignore_ascii_case(resolved_author_name.trim())
-                                || p.zalo_name
-                                    .trim()
-                                    .eq_ignore_ascii_case(resolved_author_name.trim()))
-                    })
-                    .unwrap_or(false);
-                if !matches_name {
-                    continue;
-                }
+                continue;
             }
             if !matches_vn_query(&resolved_author_name, &q_low, &q_fold)
                 && !matches_vn_query(&item.content, &q_low, &q_fold)
@@ -12885,14 +12865,7 @@ impl ZaloGuiApp {
                 continue;
             }
             rendered_count += 1;
-            let resolved_date = resolve_shared_media_date_str(
-                &item.feed_id,
-                &item_uid,
-                &item.media_list,
-                &item.date_str,
-                &self.threads,
-            );
-
+            let resolved_date = item.date_str.clone();
             egui::Frame::none()
                 .fill(pal.bg_elevated)
                 .stroke(Stroke::new(1.0_f32, pal.border))
@@ -13155,69 +13128,75 @@ impl ZaloGuiApp {
                         }
                     }
 
-                    ui.add_space(12.0);
-                    ui.separator();
-                    ui.add_space(8.0);
+                    // A missing count must not be presented as a measured zero.
+                    if item.reaction.like_count > 0 || item.reaction.comment_count > 0 {
+                        ui.add_space(12.0);
+                        ui.separator();
+                        ui.add_space(8.0);
 
-                    // Reaction & Comment Footer Pills (clean vector glyphs, no tofu boxes)
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        egui::Frame::none()
-                            .fill(pal.bg_input)
-                            .stroke(Stroke::new(1.0_f32, pal.border))
-                            .rounding(Rounding::same(16.0))
-                            .inner_margin(Margin::symmetric(12.0, 5.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 5.0;
-                                    ui.label(
-                                        RichText::new("♥")
-                                            .size(13.5)
-                                            .color(Color32::from_rgb(239, 68, 68)),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} lượt thích",
-                                            item.reaction.like_count
-                                        ))
-                                        .size(12.2)
-                                        .color(pal.text_secondary)
-                                        .strong(),
-                                    );
-                                });
-                            });
-
-                        egui::Frame::none()
-                            .fill(pal.bg_input)
-                            .stroke(Stroke::new(1.0_f32, pal.border))
-                            .rounding(Rounding::same(16.0))
-                            .inner_margin(Margin::symmetric(12.0, 5.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.label(
-                                        RichText::new(lucide::MESSAGE_SQUARE)
-                                            .size(12.5)
-                                            .color(pal.primary_hover),
-                                    );
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "{} bình luận",
-                                            item.reaction.comment_count
-                                        ))
-                                        .size(12.2)
-                                        .color(pal.text_secondary)
-                                        .strong(),
-                                    );
-                                });
-                            });
-                    });
+                        // Reaction & Comment Footer Pills (clean vector glyphs, no tofu boxes)
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if item.reaction.like_count > 0 {
+                                egui::Frame::none()
+                                    .fill(pal.bg_input)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .rounding(Rounding::same(16.0))
+                                    .inner_margin(Margin::symmetric(12.0, 5.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            ui.label(
+                                                RichText::new("♥")
+                                                    .size(13.5)
+                                                    .color(Color32::from_rgb(239, 68, 68)),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} lượt thích",
+                                                    item.reaction.like_count
+                                                ))
+                                                .size(12.2)
+                                                .color(pal.text_secondary)
+                                                .strong(),
+                                            );
+                                        });
+                                    });
+                            }
+                            if item.reaction.comment_count > 0 {
+                                egui::Frame::none()
+                                    .fill(pal.bg_input)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .rounding(Rounding::same(16.0))
+                                    .inner_margin(Margin::symmetric(12.0, 5.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            ui.label(
+                                                RichText::new(lucide::MESSAGE_SQUARE)
+                                                    .size(12.5)
+                                                    .color(pal.primary_hover),
+                                            );
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{} bình luận",
+                                                    item.reaction.comment_count
+                                                ))
+                                                .size(12.2)
+                                                .color(pal.text_secondary)
+                                                .strong(),
+                                            );
+                                        });
+                                    });
+                            }
+                        });
+                    }
                 });
 
             ui.add_space(14.0);
         }
 
-        if rendered_count == 0 && !self.feed_items.is_empty() {
+        if rendered_count == 0 && !self.feed_loading_timeline {
             ui.add_space(28.0);
             egui::Frame::none()
                 .fill(pal.bg_elevated)
@@ -13228,7 +13207,11 @@ impl ZaloGuiApp {
                     ui.set_width(col_w - 48.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new("Người dùng này chưa có bài viết nào trên Nhật ký")
+                            RichText::new(if self.feed_items.is_empty() {
+                                "Chưa có dữ liệu Nhật ký trên máy. ZepLao chưa đồng bộ trực tiếp bài đăng từ Zalo."
+                            } else {
+                                "Không có bài viết phù hợp trong dữ liệu trên máy."
+                            })
                                 .size(14.5)
                                 .color(pal.text_secondary)
                                 .strong(),
@@ -13319,7 +13302,7 @@ impl ZaloGuiApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new(format!(
-                            "Kho ảnh Nhật ký cá nhân ({} ảnh)",
+                            "Kho ảnh đại diện của tôi ({} ảnh)",
                             self.feed_avatars.len()
                         ))
                         .size(14.5)
@@ -13383,7 +13366,7 @@ impl ZaloGuiApp {
                                 tex_key: tkey,
                                 hd_tex_key: hd,
                                 full_url: item.url.clone(),
-                                title: format!("Ảnh Nhật ký ({})", item.photo_id),
+                                title: format!("Ảnh đại diện ({})", item.photo_id),
                                 sender: self.user_name.clone(),
                                 time: String::new(),
                                 zoom: 1.0,
@@ -13635,48 +13618,9 @@ fn resolve_feed_author_identity(
     (best_name, best_ava)
 }
 
-/// Resolve the true timestamp string for a chat-derived `shared_media_` card when `m.ts` exists.
-fn resolve_shared_media_date_str(
-    feed_id: &str,
-    author_uid: &str,
-    media_list: &[crate::feed::FeedMedia],
-    default_date: &str,
-    threads: &[Thread],
-) -> String {
-    if !feed_id.starts_with("shared_media_") {
-        return default_date.to_string();
-    }
-    let clean_uid = crate::feed::clean_feed_uid(author_uid);
-    if let Some(thread) = threads
-        .iter()
-        .find(|t| !t.is_group && crate::feed::clean_feed_uid(&t.id) == clean_uid)
-    {
-        let mut best_ts: i64 = 0;
-        for med in media_list {
-            if let Some(msg) = thread.messages.iter().find(|m| m.id == med.photo_id) {
-                let norm = crate::clock::normalize_ts_ms(msg.ts);
-                if norm > best_ts {
-                    best_ts = norm;
-                }
-            }
-        }
-        if best_ts > 0 {
-            let formatted = crate::feed::format_vn_timestamp_ms(best_ts);
-            if !formatted.is_empty() {
-                return formatted;
-            }
-        }
-    }
-    default_date.to_string()
-}
-
-/// Collect incoming 1-1 friend photos for feed preview without attributing outgoing user photos to friends.
-fn collect_friend_shared_media_from_threads(
-    threads: &[Thread],
-    my_uin: &str,
-) -> (Vec<String>, HashMap<String, Vec<crate::feed::FeedMedia>>) {
+/// Collect only identifiers, never message contents.
+fn timeline_profile_ids(threads: &[Thread], my_uin: &str) -> Vec<String> {
     let mut friend_uids = Vec::new();
-    let mut shared_media_by_uid: HashMap<String, Vec<crate::feed::FeedMedia>> = HashMap::new();
     let clean_my_uin = crate::feed::clean_feed_uid(my_uin);
     for t in threads {
         let tid = crate::feed::clean_feed_uid(&t.id);
@@ -13693,67 +13637,9 @@ fn collect_friend_shared_media_from_threads(
         {
             continue;
         }
-        friend_uids.push(tid.clone());
-        let mut photos = Vec::new();
-        for m in t.messages.iter().rev() {
-            if m.is_outgoing
-                || m.kind == crate::message_model::MessageKind::Delete
-                || m.sender.trim() == "Tôi"
-                || m.sender.trim() == "Zalo"
-            {
-                continue;
-            }
-            let trimmed_text = m.text.trim();
-            if trimmed_text == "[Tin nhắn đã thu hồi]"
-                || trimmed_text.starts_with("[Đã thu hồi]")
-            {
-                continue;
-            }
-            let wire_sender = m
-                .wire_ref
-                .sender
-                .as_ref()
-                .and_then(|v| {
-                    v.as_str()
-                        .map(|s| crate::feed::clean_feed_uid(s))
-                        .or_else(|| v.as_u64().map(|n| n.to_string()))
-                        .or_else(|| v.as_i64().map(|n| n.to_string()))
-                })
-                .unwrap_or_default();
-            if wire_sender == "0" || (!clean_my_uin.is_empty() && wire_sender == clean_my_uin) {
-                continue;
-            }
-            let is_photo = m.link_src.as_deref() == Some("Hình ảnh Zalo")
-                || trimmed_text == "[Hình ảnh]"
-                || trimmed_text.starts_with("[Hình ảnh] ");
-            if !is_photo {
-                continue;
-            }
-            if let Some(thumb) = m
-                .link_thumb
-                .as_deref()
-                .or(m.link_url.as_deref())
-                .filter(|u| !u.is_empty())
-            {
-                let full = m.link_url.as_deref().unwrap_or(thumb).to_string();
-                photos.push(crate::feed::FeedMedia {
-                    photo_id: m.id.clone(),
-                    media_type: "image".to_string(),
-                    url: full,
-                    thumbnail: thumb.to_string(),
-                    width: 0,
-                    height: 0,
-                });
-                if photos.len() >= 6 {
-                    break;
-                }
-            }
-        }
-        if !photos.is_empty() {
-            shared_media_by_uid.insert(tid, photos);
-        }
+        friend_uids.push(tid);
     }
-    (friend_uids, shared_media_by_uid)
+    friend_uids
 }
 
 /// Extract up to 6 concise changelog bullet lines from a GitHub Release body,

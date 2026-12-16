@@ -1569,62 +1569,17 @@ impl ZaloGuiApp {
 
                 if is_phone_like_query {
                     let raw_q = self.search_query.trim().to_string();
-                    egui::Frame::none()
-                        .fill(pal.primary.linear_multiply(0.14))
-                        .stroke(Stroke::new(1.0_f32, pal.primary))
-                        .rounding(Rounding::same(9.0))
-                        .inner_margin(Margin::symmetric(10.0, 7.0))
-                        .outer_margin(Margin::symmetric(8.0, 4.0))
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (ir, _) =
-                                    ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
-                                draw_icon_user_plus(
-                                    ui.painter(),
-                                    ir.center(),
-                                    16.0,
-                                    pal.primary_hover,
-                                );
-                                ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(format!("Tìm Zalo qua SĐT: {raw_q}"))
-                                            .size(12.2)
-                                            .color(pal.text_primary)
-                                            .strong(),
-                                    );
-                                    ui.label(
-                                        RichText::new("Nhấn nút Tìm hoặc phím Enter để tra cứu")
-                                            .size(10.8)
-                                            .color(pal.text_secondary),
-                                    );
-                                });
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let btn = egui::Button::new(
-                                        RichText::new("Tìm SĐT")
-                                            .size(11.5)
-                                            .color(Color32::WHITE)
-                                            .strong(),
-                                    )
-                                    .fill(pal.primary)
-                                    .rounding(Rounding::same(6.0));
-                                    if ui
-                                        .add(btn)
-                                        .on_hover_cursor(CursorIcon::PointingHand)
-                                        .clicked()
-                                    {
-                                        self.phone_modal_open = true;
-                                        self.phone_modal_input = raw_q.clone();
-                                        self.phone_lookup_loading = true;
-                                        self.phone_lookup_error = None;
-                                        self.phone_lookup_result = None;
-                                        if let Some(tx) = WORKER_TX.get() {
-                                            let _ =
-                                                tx.send(WorkerCmd::LookupPhone { phone: raw_q });
-                                        }
-                                    }
-                                });
-                            });
-                        });
+                    let (_, button) = phone_search_card(ui, pal, &raw_q);
+                    if button.clicked() {
+                        self.phone_modal_open = true;
+                        self.phone_modal_input = raw_q.clone();
+                        self.phone_lookup_loading = true;
+                        self.phone_lookup_error = None;
+                        self.phone_lookup_result = None;
+                        if let Some(tx) = WORKER_TX.get() {
+                            let _ = tx.send(WorkerCmd::LookupPhone { phone: raw_q });
+                        }
+                    }
                 }
 
                 // Sidebar cache (#135): skip re-filter+sort every frame unless
@@ -3071,6 +3026,7 @@ impl ZaloGuiApp {
                     .threads
                     .get(self.selected_thread_index)
                     .map(|t| {
+                        let mut seen = std::collections::HashSet::new();
                         t.messages
                             .iter()
                             .rev()
@@ -3089,7 +3045,7 @@ impl ZaloGuiApp {
                                     .or(m.link_thumb.as_deref())
                                     .or(m.link_url.as_deref())
                                     .filter(|u| !u.is_empty())?;
-                                let full = m.link_url.as_deref().unwrap_or(thumb).to_string();
+                                let full = photo_open_target(m, thumb);
                                 let title = m
                                     .link_title
                                     .clone()
@@ -3101,6 +3057,7 @@ impl ZaloGuiApp {
                                     title,
                                 ))
                             })
+                            .filter(|(_, _, url, _)| seen.insert(url.clone()))
                             .take(40)
                             .collect()
                     })
@@ -11484,6 +11441,55 @@ impl ZaloGuiApp {
             if close {
                 self.reminder_modal_open = false;
             }
+        }
+    }
+}
+
+
+fn phone_search_card(ui: &mut egui::Ui, pal: &ThemePalette, number: &str) -> (Rect, egui::Response) {
+    egui::Frame::none()
+        .fill(pal.soft_tint(pal.primary))
+        .stroke(Stroke::new(1.0, pal.soft_stroke(pal.primary)))
+        .rounding(Rounding::same(9.0))
+        .inner_margin(Margin::symmetric(10.0, 9.0))
+        .outer_margin(Margin::symmetric(8.0, 4.0))
+        .show(ui, |ui| {
+            let header = ui.horizontal(|ui| {
+                let (ir, _) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::hover());
+                draw_icon_user_plus(ui.painter(), ir.center(), 16.0, pal.primary_hover);
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(
+                    RichText::new(format!("Tìm Zalo · {number}"))
+                        .size(12.2).color(pal.text_primary).strong(),
+                ).wrap())
+            });
+            ui.add_space(6.0);
+            let btn = egui::Button::new(
+                RichText::new("Tìm số này  ·  Enter").size(12.0).color(Color32::WHITE).strong(),
+            ).fill(pal.primary).rounding(Rounding::same(6.0));
+            let response = ui.add_sized([ui.available_width(), 30.0], btn)
+                .on_hover_cursor(CursorIcon::PointingHand);
+            (header.inner.rect, response)
+        }).inner
+}
+
+#[test]
+fn phone_search_action_stays_below_number() {
+    for width in [190.0, 240.0, 305.0, 380.0] {
+        for pal in [ThemePalette::light(), ThemePalette::dark()] {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(Default::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(width);
+                    let bounds = ui.max_rect();
+                    for number in ["0901234567", "+84 901 234 567", "1234567890".repeat(4).as_str()] {
+                        let (label, button) = phone_search_card(ui, &pal, number);
+                        assert!(button.rect.top() >= label.bottom() + 5.0);
+                        assert!(button.rect.right() <= bounds.right() + 1.0);
+                        assert!(label.right() <= bounds.right() + 1.0);
+                    }
+                });
+            });
         }
     }
 }

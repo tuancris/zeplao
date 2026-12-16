@@ -2,7 +2,7 @@
 //! -------------------------------------------------------------------
 //! Cung cấp cấu trúc dữ liệu và các API tương tác mạng xã hội thời gian thực:
 //! - Lấy hồ sơ chi tiết bạn bè & chính mình (Ảnh bìa Cover HD, Avatar, Ngày sinh, Bio, lastActionTime)
-//! - Lấy kho ảnh Nhật ký cá nhân (CDN zpsocial) & hợp nhất media chia sẻ thực tế
+//! - Lấy kho ảnh Nhật ký cá nhân (CDN zpsocial)
 //! - Đóng gói binary RequestPacket chuẩn bytecode Zalo (`pw0.e`: cmd=1230/subcmd=6, `mw0.c`: cmd=2030/subcmd=0, `o41.g`: cmd=1234/2045)
 //! - Nạp và hợp nhất bài viết Nhật ký thực tế + trạng thái like/comment thời gian thực từ SQLite (`timeline_feed_1`, `user_feed`, `table_feed_real_time_like_comment`)
 
@@ -255,28 +255,11 @@ pub(crate) fn enrich_feed_item_author_from_profiles(
     profiles: &[SocialUserProfile],
 ) {
     let item_uid = clean_feed_uid(&item.author.uid);
-    let matched = if !item_uid.is_empty() {
-        profiles.iter().find(|p| clean_feed_uid(&p.uid) == item_uid)
-    } else if !item.author.display_name.trim().is_empty() {
-        profiles.iter().find(|p| {
-            p.display_name
-                .trim()
-                .eq_ignore_ascii_case(item.author.display_name.trim())
-                || p.zalo_name
-                    .trim()
-                    .eq_ignore_ascii_case(item.author.display_name.trim())
-        })
-    } else {
-        None
-    };
-
-    if let Some(prof) = matched {
-        let prof_uid = clean_feed_uid(&prof.uid);
-        if item.author.uid.trim().is_empty() && !prof_uid.is_empty() {
-            item.author.uid = prof_uid.clone();
-        } else if !item_uid.is_empty() {
-            item.author.uid = item_uid;
-        }
+    if item_uid.is_empty() || item_uid == "0" {
+        return;
+    }
+    if let Some(prof) = profiles.iter().find(|p| clean_feed_uid(&p.uid) == item_uid) {
+        item.author.uid = item_uid;
         let target_uid = &item.author.uid;
         if is_placeholder_author_name(&item.author.display_name, target_uid) {
             if !is_placeholder_author_name(&prof.display_name, &prof.uid) {
@@ -285,7 +268,8 @@ pub(crate) fn enrich_feed_item_author_from_profiles(
                 item.author.display_name = prof.zalo_name.clone();
             }
         }
-        if (item.author.avatar_url.trim().is_empty() || item.author.avatar_url.ends_with("/default"))
+        if (item.author.avatar_url.trim().is_empty()
+            || item.author.avatar_url.ends_with("/default"))
             && !prof.avatar_url.trim().is_empty()
             && !prof.avatar_url.ends_with("/default")
         {
@@ -786,107 +770,23 @@ impl crate::session::Session {
         Ok(all_profiles)
     }
 
-    /// Tổng hợp Dòng thời gian (Nhật ký) thời gian thực từ:
-    /// 1. Hồ sơ cá nhân & kho ảnh đại diện/nhật ký (`/api/social/avatar-list`, `/api/social/profile/me-v2`)
-    /// 2. Hồ sơ mạng xã hội thời gian thực của toàn bộ bạn bè (`/api/social/friend/getprofiles/v2`)
-    /// 3. Cơ sở dữ liệu Nhật ký thực tế (`timeline_feed_1`, `user_feed`, `table_feed_real_time_like_comment`)
-    /// 4. Media thực tế chia sẻ trong phiên (`shared_media_by_uid`) và cập nhật trạng thái/ảnh bìa thực tế của bạn bè
+    /// Profiles supply author metadata only. Posts must originate in timeline tables.
     pub async fn fetch_timeline_feed(
         &self,
         friend_uids: &[String],
-        shared_media_by_uid: &HashMap<String, Vec<FeedMedia>>,
     ) -> Result<(Vec<SocialUserProfile>, Vec<FeedItem>)> {
         let mut items: Vec<FeedItem> = Vec::new();
         let mut seen_feed_ids: HashSet<String> = HashSet::new();
-        let now_ms = chrono::Utc::now().timestamp_millis();
 
         let my_uid = self
             .login
             .as_ref()
             .map(|l| clean_feed_uid(&l.uin))
             .unwrap_or_default();
-        let mut my_name = self
-            .login
-            .as_ref()
-            .map(|l| l.display_name.clone())
-            .unwrap_or_else(|| "Tôi".to_string());
-        let mut my_ava = self
-            .login
-            .as_ref()
-            .map(|l| l.avatar.clone())
-            .unwrap_or_default();
-
         let my_profile_opt = self.get_my_social_profile().await.ok();
-        if let Some(ref mp) = my_profile_opt {
-            if !is_placeholder_author_name(&mp.display_name, &my_uid)
-                || is_placeholder_author_name(&my_name, &my_uid)
-            {
-                if !mp.display_name.trim().is_empty() {
-                    my_name = mp.display_name.clone();
-                }
-            }
-            if !mp.avatar_url.is_empty() {
-                my_ava = mp.avatar_url.clone();
-            }
-        }
-
-        if let Ok(my_photos) = self.get_my_social_avatar_list(1, 20).await {
-            if !my_photos.is_empty() {
-                let my_ts_ms = my_profile_opt
-                    .as_ref()
-                    .and_then(|p| p.last_action_time)
-                    .map(|t| if t < 100_000_000_000 { (t * 1000) as i64 } else { t as i64 })
-                    .unwrap_or(now_ms);
-                let feed_id = format!("my_album_{my_uid}");
-                seen_feed_ids.insert(feed_id.clone());
-                items.push(FeedItem {
-                    feed_id,
-                    author: FeedAuthor {
-                        uid: my_uid.clone(),
-                        display_name: my_name.clone(),
-                        avatar_url: my_ava.clone(),
-                    },
-                    date_str: if my_ts_ms > 0 {
-                        format_vn_timestamp_ms(my_ts_ms)
-                    } else {
-                        "Kho ảnh cá nhân".to_string()
-                    },
-                    content: my_profile_opt
-                        .as_ref()
-                        .filter(|p| !p.status.trim().is_empty())
-                        .map(|p| p.status.clone())
-                        .unwrap_or_else(|| {
-                            format!("Album ảnh đại diện mạng xã hội ({} ảnh)", my_photos.len())
-                        }),
-                    status_badge: Some("Album ảnh".to_string()),
-                    media_list: my_photos,
-                    reaction: FeedReaction {
-                        like_count: 0,
-                        comment_count: 0,
-                        is_liked: false,
-                        top_reactions: Vec::new(),
-                    },
-                    comments: Vec::new(),
-                    timestamp_ms: my_ts_ms,
-                });
-            }
-        }
 
         let mut ordered_uids: Vec<String> = Vec::new();
         let mut uid_set: HashSet<String> = HashSet::new();
-        let mut priority_uids: Vec<String> = Vec::new();
-        for u in shared_media_by_uid.keys() {
-            let trimmed = clean_feed_uid(u);
-            if !trimmed.is_empty()
-                && trimmed != "0"
-                && trimmed != my_uid
-                && !trimmed.starts_with("group_")
-                && uid_set.insert(trimmed.clone())
-            {
-                ordered_uids.push(trimmed.clone());
-                priority_uids.push(trimmed);
-            }
-        }
         for u in friend_uids {
             let trimmed = clean_feed_uid(u);
             if !trimmed.is_empty()
@@ -906,24 +806,8 @@ impl crate::session::Session {
             .unwrap_or_default();
 
         let mut missing_or_incomplete: Vec<String> = Vec::new();
-        let mut missing_seen: HashSet<String> = HashSet::new();
-        let is_profile_incomplete = |p: &SocialUserProfile| {
-            is_placeholder_author_name(&p.display_name, &p.uid) || p.avatar_url.trim().is_empty()
-        };
-        for uid in &priority_uids {
-            let needs_lookup = profiles
-                .iter()
-                .find(|p| clean_feed_uid(&p.uid) == *uid)
-                .map(is_profile_incomplete)
-                .unwrap_or(true);
-            if needs_lookup && missing_seen.insert(uid.clone()) {
-                missing_or_incomplete.push(uid.clone());
-            }
-        }
         for uid in batch_ids.iter().take(60) {
-            if !profiles.iter().any(|p| clean_feed_uid(&p.uid) == *uid)
-                && missing_seen.insert(uid.clone())
-            {
+            if !profiles.iter().any(|p| clean_feed_uid(&p.uid) == *uid) {
                 missing_or_incomplete.push(uid.clone());
             }
         }
@@ -933,25 +817,6 @@ impl crate::session::Session {
                 if let Ok(mini_map) = crate::chat::get_mini_profiles(self, chunk).await {
                     for (raw_k, pval) in &mini_map {
                         upsert_mini_profile_into_profiles(&mut profiles, raw_k, pval);
-                    }
-                }
-            }
-            for uid in priority_uids.iter().take(15) {
-                let still_missing = profiles
-                    .iter()
-                    .find(|p| clean_feed_uid(&p.uid) == *uid)
-                    .map(is_profile_incomplete)
-                    .unwrap_or(true);
-                if still_missing {
-                    if let Ok(p) = self.get_friend_social_profile(uid).await {
-                        if let Some(existing) = profiles
-                            .iter_mut()
-                            .find(|ep| clean_feed_uid(&ep.uid) == clean_feed_uid(&p.uid))
-                        {
-                            merge_profile_into(existing, p);
-                        } else {
-                            profiles.push(p);
-                        }
                     }
                 }
             }
@@ -995,148 +860,6 @@ impl crate::session::Session {
             }
         }
 
-        let profile_map: HashMap<String, &SocialUserProfile> = profiles
-            .iter()
-            .map(|p| (clean_feed_uid(&p.uid), p))
-            .collect();
-
-        for (uid, media_vec) in shared_media_by_uid {
-            if media_vec.is_empty() {
-                continue;
-            }
-            let clean_uid = clean_feed_uid(uid);
-            if clean_uid.is_empty() || clean_uid == my_uid {
-                continue;
-            }
-            let feed_id = format!("shared_media_{clean_uid}");
-            if !seen_feed_ids.insert(feed_id.clone()) {
-                continue;
-            }
-            let (display_name, avatar_url, status_text, ts_ms) =
-                if let Some(prof) = profile_map.get(&clean_uid) {
-                    let ts = prof
-                        .last_action_time
-                        .map(|t| if t < 100_000_000_000 { (t * 1000) as i64 } else { t as i64 })
-                        .unwrap_or(now_ms - 1_000);
-                    let best_name = if !is_placeholder_author_name(&prof.display_name, &clean_uid) {
-                        prof.display_name.clone()
-                    } else if !is_placeholder_author_name(&prof.zalo_name, &clean_uid) {
-                        prof.zalo_name.clone()
-                    } else {
-                        prof.display_name.clone()
-                    };
-                    (best_name, prof.avatar_url.clone(), prof.status.clone(), ts)
-                } else {
-                    (
-                        clean_uid.clone(),
-                        String::new(),
-                        String::new(),
-                        now_ms - 1_000,
-                    )
-                };
-
-            let date_str = format_vn_timestamp_ms(ts_ms);
-            let content = if !status_text.trim().is_empty() {
-                status_text
-            } else {
-                format!("Đã chia sẻ {} ảnh/video", media_vec.len())
-            };
-
-            items.push(FeedItem {
-                feed_id,
-                author: FeedAuthor {
-                    uid: clean_uid,
-                    display_name,
-                    avatar_url,
-                },
-                date_str,
-                content,
-                status_badge: Some("Ảnh chia sẻ".to_string()),
-                media_list: media_vec.clone(),
-                reaction: FeedReaction {
-                    like_count: 0,
-                    comment_count: 0,
-                    is_liked: false,
-                    top_reactions: Vec::new(),
-                },
-                comments: Vec::new(),
-                timestamp_ms: ts_ms,
-            });
-        }
-
-        // Với bạn bè có trạng thái (status) hoặc ảnh bìa (cover_url) thực tế từ `/api/social/friend/getprofiles/v2`
-        // mà chưa có bài đăng nào trong danh sách, hiển thị thẻ hoạt động hồ sơ thực tế của họ
-        for prof in &profiles {
-            if prof.uid == my_uid {
-                continue;
-            }
-            let has_status = !prof.status.trim().is_empty();
-            let has_cover = !prof.cover_url.trim().is_empty();
-            if !has_status && !has_cover {
-                continue;
-            }
-            if items.iter().any(|it| it.author.uid == prof.uid) {
-                continue;
-            }
-
-            let feed_id = format!("profile_activity_{}", prof.uid);
-            if !seen_feed_ids.insert(feed_id.clone()) {
-                continue;
-            }
-
-            let ts_ms = prof
-                .last_action_time
-                .map(|t| if t < 100_000_000_000 { (t * 1000) as i64 } else { t as i64 })
-                .unwrap_or(0);
-            let date_str = if ts_ms > 0 {
-                format_vn_timestamp_ms(ts_ms)
-            } else {
-                "Hoạt động gần đây".to_string()
-            };
-
-            let mut media_list = Vec::new();
-            if has_cover {
-                let norm_cover = normalize_social_media_url(&prof.cover_url);
-                media_list.push(FeedMedia {
-                    photo_id: format!("cover_{}", prof.uid),
-                    media_type: "image".to_string(),
-                    url: norm_cover.clone(),
-                    thumbnail: norm_cover,
-                    width: 0,
-                    height: 0,
-                });
-            }
-
-            let badge = if has_status && has_cover {
-                Some("Tiểu sử & Ảnh bìa".to_string())
-            } else if has_status {
-                Some("Trạng thái".to_string())
-            } else {
-                Some("Ảnh bìa".to_string())
-            };
-
-            items.push(FeedItem {
-                feed_id,
-                author: FeedAuthor {
-                    uid: prof.uid.clone(),
-                    display_name: prof.display_name.clone(),
-                    avatar_url: prof.avatar_url.clone(),
-                },
-                date_str,
-                content: prof.status.clone(),
-                status_badge: badge,
-                media_list,
-                reaction: FeedReaction {
-                    like_count: 0,
-                    comment_count: 0,
-                    is_liked: false,
-                    top_reactions: Vec::new(),
-                },
-                comments: Vec::new(),
-                timestamp_ms: ts_ms,
-            });
-        }
-
         // Sắp xếp toàn bộ dòng thời gian theo timestamp thực tế mới nhất lên đầu
         items.sort_by(|a, b| {
             b.timestamp_ms
@@ -1155,7 +878,9 @@ struct RealtimeFeedStat {
     is_liked: Option<bool>,
 }
 
-fn load_realtime_like_comment_map(conn: &rusqlite::Connection) -> HashMap<String, RealtimeFeedStat> {
+fn load_realtime_like_comment_map(
+    conn: &rusqlite::Connection,
+) -> HashMap<String, RealtimeFeedStat> {
     let mut map = HashMap::new();
     let exists: bool = conn
         .query_row(
@@ -1170,9 +895,9 @@ fn load_realtime_like_comment_map(conn: &rusqlite::Connection) -> HashMap<String
         return map;
     }
 
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT fid, tot, is_like, tot_cmt FROM table_feed_real_time_like_comment",
-    ) {
+    if let Ok(mut stmt) =
+        conn.prepare("SELECT fid, tot, is_like, tot_cmt FROM table_feed_real_time_like_comment")
+    {
         if let Ok(rows) = stmt.query_map([], |row| {
             let fid: String = row.get(0)?;
             let tot: i64 = row.get(1).unwrap_or(-1);
@@ -1182,7 +907,11 @@ fn load_realtime_like_comment_map(conn: &rusqlite::Connection) -> HashMap<String
         }) {
             for r in rows.flatten() {
                 let (fid, tot, is_like, tot_cmt) = r;
-                if fid.is_empty() {
+                if fid.is_empty()
+                    || ["shared_media_", "profile_activity_", "my_album_"]
+                        .iter()
+                        .any(|prefix| fid.starts_with(prefix))
+                {
                     continue;
                 }
                 map.insert(
@@ -1419,20 +1148,22 @@ fn parse_feed_item_json(
 ) -> Option<FeedItem> {
     let item = val.get("item").unwrap_or(val);
     let author = extract_feed_author(item)?;
+    if author.uid.is_empty() || author.uid == "0" {
+        return None;
+    }
     let clean_target = clean_feed_uid(target_uid);
 
-    let matches_target = clean_target.is_empty()
-        || author.uid == clean_target
-        || author
-            .display_name
-            .trim()
-            .eq_ignore_ascii_case(target_uid.trim());
+    let matches_target = clean_target.is_empty() || author.uid == clean_target;
     if !matches_target {
         return None;
     }
 
     let fid = extract_json_id(item, &["fid", "feedId", "id"]).unwrap_or_default();
-    if fid.is_empty() {
+    if fid.is_empty()
+        || ["shared_media_", "profile_activity_", "my_album_"]
+            .iter()
+            .any(|prefix| fid.starts_with(prefix))
+    {
         return None;
     }
 
@@ -1559,7 +1290,8 @@ fn parse_feed_item_json(
 
 /// Nạp dữ liệu bài viết thật từ bảng `timeline_feed_1`, `user_feed` và hợp nhất số liệu real-time từ `table_feed_real_time_like_comment`
 pub fn load_real_timeline_from_sqlite(db_path: &str, target_uid: &str) -> Result<Vec<FeedItem>> {
-    let conn = rusqlite::Connection::open(db_path)?;
+    let conn =
+        rusqlite::Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let rt_stats = load_realtime_like_comment_map(&conn);
 
     let mut feeds = Vec::new();
@@ -1606,4 +1338,26 @@ pub fn load_real_timeline_from_sqlite(db_path: &str, target_uid: &str) -> Result
     });
 
     Ok(feeds)
+}
+
+#[test]
+fn timeline_rejects_generated_cards_and_name_matches() {
+    let mut post = json!({"header":{"uid":"123", "name":"456"}, "content":{"caption":"hello"}});
+    let stats = HashMap::new();
+    for id in [
+        "shared_media_123",
+        "my_album_123",
+        "profile_activity_123",
+        "",
+    ] {
+        post["fid"] = json!(id);
+        assert!(parse_feed_item_json(&post, "", &stats).is_none());
+    }
+    post["fid"] = json!("real_1");
+    assert!(parse_feed_item_json(&post, "456", &stats).is_none());
+    let item = parse_feed_item_json(&post, "123", &stats).unwrap();
+    assert_eq!(item.content, "hello");
+    assert!(item.date_str.is_empty());
+    post["header"] = json!({"name":"456"});
+    assert!(parse_feed_item_json(&post, "", &stats).is_none());
 }
