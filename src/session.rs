@@ -120,6 +120,9 @@ pub struct Domains {
     /// `zpw_service_map_v3.sticker[0]` — `/api/message/sticker/*` catalog & search endpoints.
     #[serde(default = "default_sticker")]
     pub sticker: String,
+    /// Authenticated ZInstant action service (service-map key "push_act").
+    #[serde(default)]
+    pub zinstant: String,
     /// `zpw_ws[...]` — control websocket endpoints (`wss://wsN-msg.chat.zalo.me`).
     ///
     /// [O] The server hands back full `wss://` URLs in the login config; the client never
@@ -137,6 +140,24 @@ pub struct Domains {
     /// Winning host per endpoint remembered in-memory for the current session (#27).
     #[serde(skip)]
     pub preferred_host: Arc<std::sync::Mutex<std::collections::BTreeMap<String, String>>>,
+}
+
+pub(crate) fn is_zinstant_service_host(host: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(host) else {
+        return false;
+    };
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.host_str().is_some_and(|host| {
+            [".zalo.me", ".zaloapp.com"]
+                .iter()
+                .any(|suffix| host.ends_with(suffix))
+        })
 }
 
 fn default_lp_chat() -> String {
@@ -188,6 +209,7 @@ impl Default for Domains {
             cloud_msg: default_cloud_msg(),
             voice_call: default_voice_call(),
             sticker: default_sticker(),
+            zinstant: String::new(),
             ws: default_ws(),
             service_map_candidates: std::collections::BTreeMap::new(),
             saved_candidates: std::collections::BTreeMap::new(),
@@ -295,6 +317,15 @@ impl Domains {
             if !verified || slot.is_empty() {
                 *slot = v;
             }
+        }
+        if let Some(host) = map
+            .get("push_act")
+            .map(all_urls)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|host| is_zinstant_service_host(host))
+        {
+            self.zinstant = host;
         }
         if crate::endpoints::service("conversation").is_none() {
             if let Some(v) = map.get("conversation").and_then(first_url) {

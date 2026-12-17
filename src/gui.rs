@@ -792,6 +792,12 @@ pub enum GuiEvent {
         key: String,
         permanent: bool,
     },
+    OaQuickReplyDone {
+        uin: String,
+        thread_id: String,
+        msg_id: String,
+        result: Result<Option<crate::chat::OaRichCard>, String>,
+    },
     ZInstantCardLoaded {
         msg_id: String,
         card: crate::chat::OaRichCard,
@@ -2116,6 +2122,7 @@ pub struct ZaloGuiApp {
     sticker_textures: HashMap<String, TextureHandle>,
     texture_lru: crate::media_resources::ResourceLru,
     last_frame_textures: HashSet<String>,
+    pending_oa_replies: HashSet<(String, String, String)>,
     loading_stickers: HashSet<String>,
     /// Tracks sticker/avatar/thumb URLs that failed to download: `(attempts, last_failed_at)`.
     failed_stickers: HashMap<String, (u8, std::time::Instant)>,
@@ -2612,6 +2619,7 @@ impl ZaloGuiApp {
                 if cfg!(target_os = "macos") { 16 } else { 32 } * 1024 * 1024,
             ),
             last_frame_textures: HashSet::new(),
+            pending_oa_replies: HashSet::new(),
             loading_stickers: HashSet::new(),
             failed_stickers: HashMap::new(),
             pending_texture_uploads: VecDeque::new(),
@@ -5660,6 +5668,42 @@ impl ZaloGuiApp {
                         );
                         ctx.request_repaint();
                     }
+                }
+                GuiEvent::OaQuickReplyDone {
+                    uin,
+                    thread_id,
+                    msg_id,
+                    result,
+                } => {
+                    self.pending_oa_replies.remove(&(
+                        uin.clone(),
+                        thread_id.clone(),
+                        msg_id.clone(),
+                    ));
+                    if self.user_uin != uin {
+                        continue;
+                    }
+                    match result {
+                        Ok(card) => {
+                            if let Some(card) = card {
+                                if let Some(message) = self
+                                    .threads
+                                    .iter_mut()
+                                    .find(|thread| thread.id == thread_id)
+                                    .and_then(|thread| {
+                                        thread.messages.iter_mut().find(|m| m.id == msg_id)
+                                    })
+                                {
+                                    message.oa_card = Some(card);
+                                }
+                            }
+                            self.show_toast("Đã gửi lựa chọn tới Zalo OA");
+                        }
+                        Err(error) => {
+                            self.show_toast(format!("Không gửi được lựa chọn OA: {error}"))
+                        }
+                    }
+                    ctx.request_repaint();
                 }
                 GuiEvent::ZInstantCardLoaded { msg_id, card } => {
                     let key = format!("zinst_{msg_id}");

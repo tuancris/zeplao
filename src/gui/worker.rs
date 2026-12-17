@@ -634,6 +634,13 @@ pub enum WorkerCmd {
         key: String,
         url: String,
     },
+    OaQuickReply {
+        uin: String,
+        thread_id: String,
+        is_group: bool,
+        message: crate::chat::ChatMessage,
+        action: crate::chat::OaQuickReply,
+    },
     FetchZInstantCard {
         msg_id: String,
         url: String,
@@ -4565,6 +4572,48 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                             });
                         }
+                        WorkerCmd::OaQuickReply { uin, thread_id, is_group, message, action } => {
+                            let session = session.clone();
+                            let gui_tx = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let result = async {
+                                    let mut current = session.lock().await.clone();
+                                    anyhow::ensure!(current.login.as_ref().is_some_and(|login| login.uin == uin),
+                                        "Tài khoản đã thay đổi");
+                                    let host = crate::login::resolve_zinstant_domain(&current).await?;
+                                    {
+                                        let mut active = session.lock().await;
+                                        anyhow::ensure!(active.login.as_ref().is_some_and(|login| login.uin == uin),
+                                            "Tài khoản đã thay đổi");
+                                        if active.domains.zinstant != host {
+                                            active.domains.zinstant = host;
+                                            let _ = active.save_to_file("session.json");
+                                        }
+                                        current = active.clone();
+                                    }
+                                    crate::chat::send_oa_action_query(&current, &thread_id, is_group, &message, &action).await?;
+                                    let card = message.oa_card.clone().filter(|_| action.hide_after).map(|mut card| {
+                                        card.zinstant_buttons_hidden = Some(true);
+                                        card
+                                    });
+                                    if let Some(card) = card.clone() {
+                                        let db = crate::store::db_path_for_account(&uin);
+                                        let id = message.id.clone();
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            if let Ok(store) = crate::store::MessageStore::open(&db) {
+                                                let _ = store.update_message_oa_card(&id, &card);
+                                            }
+                                        }).await;
+                                    }
+                                    Ok::<_, anyhow::Error>(card)
+                                }.await.map_err(|error| error.to_string());
+                                let _ = gui_tx.send(GuiEvent::OaQuickReplyDone {
+                                    uin, thread_id, msg_id: message.id, result,
+                                });
+                                ctx.request_repaint();
+                            });
+                        }
                         WorkerCmd::FetchZInstantCard {
                             msg_id,
                             url,
@@ -4747,11 +4796,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 };
                                 let _ = tokio::task::spawn_blocking(move || {
                                     let _permit_guard = _decode_permit;
-                                    let is_svg = bytes.len() >= 5
-                                        && (bytes.starts_with(b"<svg")
-                                            || bytes.starts_with(b"<?xml")
-                                            || bytes.windows(5).any(|w| w == b"<svg "));
-                                    if is_svg {
+                                    if looks_like_svg(&bytes) {
                                         // SVG không decode được bằng image crate: fail vĩnh viễn,
                                         // không xoá cache, bubble hiển thị link fallback (#5508).
                                         let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
@@ -6806,6 +6851,43 @@ pub(super) fn media_file_name(hint: &str, url: &str, content_type: &str, ts: i64
 }
 
 /// Download attachment bytes for in-app preview, bounded at 10 MiB (no disk write).
+fn looks_like_svg(bytes: &[u8]) -> bool {
+    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let head = bytes.trim_ascii_start();
+    head.starts_with(b"<?xml")
+        || head.strip_prefix(b"<svg").is_some_and(|rest| {
+            rest.first()
+                .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn svg_sniff_does_not_reject_valid_png_with_svg_marker() {
+    use image::ImageEncoder;
+
+    assert!(looks_like_svg(b" \n<svg viewBox='0 0 1 1'/>"));
+    assert!(looks_like_svg(b"\xef\xbb\xbf\n<?xml version='1.0'?><svg/>"));
+    assert!(!looks_like_svg(b"<svgish>"));
+
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png)
+        .write_image(&[0, 0, 0], 1, 1, image::ExtendedColorType::Rgb8)
+        .unwrap();
+    // Valid ancillary tEXt chunk containing the same byte sequence as the reported PNG.
+    let iend = png.len() - 12;
+    png.splice(
+        iend..iend,
+        [
+            0, 0, 0, 13, b't', b'E', b'X', b't', b'N', b'o', b't', b'e', 0, b'a', b' ', b'<', b's',
+            b'v', b'g', b' ', b'b', 0x77, 0xfd, 0x65, 0x62,
+        ],
+    );
+    assert!(png.windows(5).any(|w| w == b"<svg "));
+    assert!(!looks_like_svg(&png));
+    assert!(image::load_from_memory(&png).is_ok());
+}
+
 async fn fetch_and_parse_zinstant_card(
     url: &str,
     base: &crate::chat::OaRichCard,

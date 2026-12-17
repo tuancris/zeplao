@@ -3,6 +3,12 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.35] - 2026-12-17
+
+- Sửa lỗi ảnh PNG hợp lệ bị nhận nhầm là SVG và hiện ô Lỗi ảnh.
+- Hiển thị và xử lý các nút chọn trên thẻ tin nhắn Zalo OA dạng ZInstant.
+- Cảm ơn [nthuc](https://github.com/nthuc) đã phân tích nguyên nhân và đề xuất hai bản vá trong [issue #3](https://github.com/tuancris/zeplao/issues/3).
+
 ## [1.1.34] - 2026-12-17
 
 - Thêm Chặn, Bỏ chặn và Hủy kết bạn. Quản lý danh sách đã chặn trong Cài đặt → Quyền riêng tư. ([#1](https://github.com/tuancris/zeplao/issues/1))

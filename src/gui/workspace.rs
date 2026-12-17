@@ -7715,6 +7715,25 @@ impl ZaloGuiApp {
                             match action {
                                 // Unwrapped above; albums never nest.
                                 BubbleAction::AlbumMember { .. } => {}
+                                BubbleAction::OaQuickReply(action) => {
+                                    let key = (self.user_uin.clone(), thread_id.clone(), m.id.clone());
+                                    if !self.pending_oa_replies.contains(&key) {
+                                        let sent = WORKER_TX.get().is_some_and(|tx| {
+                                            tx.send(WorkerCmd::OaQuickReply {
+                                                uin: self.user_uin.clone(),
+                                                thread_id: thread_id.clone(),
+                                                is_group,
+                                                message: m,
+                                                action,
+                                            }).is_ok()
+                                        });
+                                        if sent {
+                                            self.pending_oa_replies.insert(key);
+                                        } else {
+                                            self.show_toast("Chưa kết nối với Zalo");
+                                        }
+                                    }
+                                }
                                 BubbleAction::Reply => {
                                     if is_group && !m.is_outgoing {
                                         let sender_trimmed = m.sender.trim();

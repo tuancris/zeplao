@@ -2540,7 +2540,7 @@ pub(super) fn render_message_body(
     }
 
     if let Some(oa_card) = extract_oa_card_view(msg) {
-        render_oa_rich_card(
+        return render_oa_rich_card(
             ui,
             msg,
             &oa_card,
@@ -2552,7 +2552,6 @@ pub(super) fn render_message_body(
             loading_stickers,
             failed_stickers,
         );
-        return None;
     }
 
     let Some((caption, url, domain)) = extract_message_link_view(msg) else {
@@ -2909,14 +2908,14 @@ fn render_oa_rich_card(
     sticker_textures: &HashMap<String, TextureHandle>,
     loading_stickers: &mut HashSet<String>,
     failed_stickers: &HashMap<String, (u8, std::time::Instant)>,
-) {
+) -> Option<BubbleAction> {
     let card_width = compute_oa_card_width(
         max_text_width,
         oa_card_has_banner(card),
         !card.items.is_empty(),
     );
     if card_width <= 1.0 {
-        return;
+        return None;
     }
     let primary_url = resolve_oa_card_primary_url(card);
     if card.needs_zinstant_hydrate() {
@@ -3273,10 +3272,11 @@ fn render_oa_rich_card(
         rendered_any_top = true;
     }
 
+    let mut action = None;
     let visible_buttons: Vec<&crate::chat::OaCardButton> = card
         .buttons
         .iter()
-        .filter(|b| !b.label.trim().is_empty())
+        .filter(|b| card.zinstant_buttons_hidden != Some(true) && !b.label.trim().is_empty())
         .collect();
     if !visible_buttons.is_empty() {
         if rendered_any_top {
@@ -3298,14 +3298,21 @@ fn render_oa_rich_card(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                 for btn in &visible_buttons {
-                    render_oa_action_button(ui, btn, primary_url, pal, btn_w);
+                    if let Some(clicked) = render_oa_action_button(ui, btn, primary_url, pal, btn_w)
+                    {
+                        action = Some(clicked);
+                    }
                 }
             });
         } else {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 5.0;
                 for btn in &visible_buttons {
-                    render_oa_action_button(ui, btn, primary_url, pal, Some(card_width));
+                    if let Some(clicked) =
+                        render_oa_action_button(ui, btn, primary_url, pal, Some(card_width))
+                    {
+                        action = Some(clicked);
+                    }
                 }
             });
         }
@@ -3330,6 +3337,44 @@ fn render_oa_rich_card(
         }
         attach_url_copy_menu(&resp, u);
     }
+    action
+}
+
+#[test]
+fn oa_button_click_yields_quick_reply_without_a_url() {
+    let reply = crate::chat::OaQuickReply {
+        query: "Bảo hành".into(),
+        query_src: 17,
+        hide_after: true,
+    };
+    let button = crate::chat::OaCardButton {
+        label: "Bảo Hành Tài Khoản".into(),
+        action: Some("action.query.hide.v2".into()),
+        quick_reply: Some(reply.clone()),
+        ..Default::default()
+    };
+    let ctx = egui::Context::default();
+    let mut action = None;
+    let pos = egui::pos2(50.0, 22.0);
+    for pressed in [None, Some(true), Some(false)] {
+        let mut input = egui::RawInput::default();
+        input.events.push(egui::Event::PointerMoved(pos));
+        if let Some(pressed) = pressed {
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Default::default(),
+            });
+        }
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                action =
+                    render_oa_action_button(ui, &button, None, &ThemePalette::dark(), Some(200.0));
+            });
+        });
+    }
+    assert!(action == Some(BubbleAction::OaQuickReply(reply)));
 }
 
 fn render_oa_action_button(
@@ -3338,7 +3383,7 @@ fn render_oa_action_button(
     fallback_url: Option<&str>,
     pal: &ThemePalette,
     full_width: Option<f32>,
-) {
+) -> Option<BubbleAction> {
     let label = truncate_chars(btn.label.trim(), 42);
     let target_url = btn
         .url
@@ -3357,7 +3402,8 @@ fn render_oa_action_button(
             }
         });
 
-    let (fill, stroke_col, txt_col) = if target_url.is_some() {
+    let enabled = target_url.is_some() || btn.quick_reply.is_some();
+    let (fill, stroke_col, txt_col) = if enabled {
         (
             pal.primary,
             pal.primary_hover.gamma_multiply(0.35),
@@ -3375,7 +3421,13 @@ fn render_oa_action_button(
     } else {
         widget = widget.min_size(Vec2::new(72.0, 28.0));
     }
-    let resp = ui.add_enabled(target_url.is_some(), widget);
+    let resp = ui.add_enabled(enabled, widget);
+    if let Some(query) = &btn.quick_reply {
+        return resp
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+            .then(|| BubbleAction::OaQuickReply(query.clone()));
+    }
     if let Some(u) = target_url {
         let resp = resp
             .on_hover_cursor(CursorIcon::PointingHand)
@@ -3393,6 +3445,7 @@ fn render_oa_action_button(
             .unwrap_or_else(|| "Thao tác Zalo OA — không có liên kết web trực tiếp".to_string());
         resp.on_disabled_hover_text(tip);
     }
+    None
 }
 
 /// Classified attachment kind for the file/video/voice/doc bubble (#74 follow-up).
@@ -5820,6 +5873,7 @@ pub(super) fn render_chat_bubble(
 #[derive(Clone, PartialEq)]
 pub(super) enum BubbleAction {
     Reply,
+    OaQuickReply(crate::chat::OaQuickReply),
     #[allow(dead_code)]
     Mention(String),
     JumpToQuoted(String),

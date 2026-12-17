@@ -222,6 +222,27 @@ fn flatten_query(v: &Value) -> String {
         .join("&")
 }
 
+/// Use the service map from the current session, or fetch it for older sessions.
+pub(crate) async fn resolve_zinstant_domain(s: &Session) -> Result<String> {
+    if crate::session::is_zinstant_service_host(&s.domains.zinstant) {
+        return Ok(s.domains.zinstant.clone());
+    }
+    let info = get_login_info(s).await?;
+    let config = info.get("data").unwrap_or(&info);
+    let mut domains = s.domains.clone();
+    if let Some(map) = config
+        .get("zpw_service_map_v3")
+        .or_else(|| config.get("zpw_service_map_new"))
+    {
+        domains.apply_service_map(map);
+    }
+    anyhow::ensure!(
+        crate::session::is_zinstant_service_host(&domains.zinstant),
+        "Zalo chưa cung cấp dịch vụ thao tác OA cho phiên này"
+    );
+    Ok(domains.zinstant)
+}
+
 /// `GET /api/login/getLoginInfo` — returns session keys (dkey, zpw_enk, endpoints).
 pub async fn get_login_info(s: &Session) -> Result<Value> {
     let client_time = unix_now();

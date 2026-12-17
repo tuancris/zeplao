@@ -31,6 +31,15 @@ pub struct OaCardButton {
     pub url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_reply: Option<OaQuickReply>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OaQuickReply {
+    pub query: String,
+    pub query_src: i64,
+    pub hide_after: bool,
 }
 
 /// Structured rich card payload for OA (`chat.list.action`), ZInstant/MiniApp
@@ -55,6 +64,8 @@ pub struct OaRichCard {
     pub buttons: Vec<OaCardButton>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zinstant_html_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zinstant_buttons_hidden: Option<bool>,
 }
 
 impl OaRichCard {
@@ -116,17 +127,26 @@ impl OaRichCard {
         {
             score += 1;
         }
+        if self.buttons.iter().any(|b| b.quick_reply.is_some()) {
+            score += 4;
+        }
+        if self.zinstant_buttons_hidden == Some(true) {
+            score += 16;
+        }
         score
     }
 
-    /// True when the card carries an allowed ZInstant PC HTML URL and lacks banner/buttons/items.
+    /// True when the PC HTML may supply missing ZInstant actions.
     pub fn needs_zinstant_hydrate(&self) -> bool {
         self.zinstant_html_url
             .as_deref()
             .is_some_and(is_allowed_zinstant_url)
-            && self.banner_thumb.is_none()
-            && self.items.is_empty()
-            && self.buttons.is_empty()
+            && self.zinstant_buttons_hidden != Some(true)
+            && (self.buttons.is_empty()
+                || self.buttons.iter().any(|b| {
+                    b.quick_reply.is_none()
+                        && b.action.as_deref().is_some_and(is_zinstant_query_action)
+                }))
     }
 }
 
@@ -382,6 +402,7 @@ impl ChatMessage {
             items: Vec::new(),
             buttons: Vec::new(),
             zinstant_html_url: None,
+            zinstant_buttons_hidden: None,
         })
     }
 
@@ -2440,6 +2461,65 @@ fn format_incoming_zalo_rtf(title: &str, params_str: &str) -> String {
 }
 
 /// Send a 1-1 text message: `POST {domains.chat}/api/message/sms?{common}`
+pub(crate) async fn send_oa_action_query(
+    s: &Session,
+    dest_id: &str,
+    is_group: bool,
+    message: &ChatMessage,
+    action: &OaQuickReply,
+) -> Result<()> {
+    ensure_contact_can_interact(s, dest_id, is_group)?;
+    let tracking_id = wire_identity(message.wire_ref.server_id.as_ref())
+        .or_else(|| server_message_id(message))
+        .filter(|id| id.bytes().all(|byte| byte.is_ascii_digit()))
+        .context("Tin nhắn OA chưa có mã máy chủ")?;
+    let params = s.encoded_params(&oa_action_query_payload(
+        &s.imei,
+        dest_id,
+        is_group,
+        &tracking_id,
+        action,
+    ))?;
+    let url = format!(
+        "{}/api/action/query?{}",
+        s.domains.zinstant.trim_end_matches('/'),
+        s.common_params(),
+    );
+    let response = s.post_form(&url, format!("params={params}")).await?;
+    check_direct_send_response(&response)?;
+    let response = s.maybe_decrypt(response, s.session_key_bytes()).await;
+    check_oa_action_acknowledgement(&response)
+}
+
+fn check_oa_action_acknowledgement(response: &Value) -> Result<()> {
+    check_direct_send_response(response)?;
+    anyhow::ensure!(
+        pick_str(response, &["error_code"]).as_deref() == Some("0")
+            && response
+                .get("data")
+                .is_none_or(|data| data.as_str().is_none_or(str::is_empty)),
+        "Phản hồi thao tác OA từ Zalo không hợp lệ"
+    );
+    Ok(())
+}
+
+fn oa_action_query_payload(
+    imei: &str,
+    dest_id: &str,
+    is_group: bool,
+    tracking_id: &str,
+    action: &OaQuickReply,
+) -> Value {
+    json!({
+        "destType": u8::from(is_group),
+        "destId": dest_id,
+        "querySrc": action.query_src,
+        "queryData": action.query,
+        "trackingData": {"type": 0, "trackingMsgId": tracking_id},
+        "imei": imei,
+    })
+}
+
 pub async fn send_message(s: &Session, to_id: &str, text: &str) -> Result<Value> {
     send_message_with_client_id(s, to_id, text, next_client_message_id()).await
 }
@@ -8707,8 +8787,16 @@ fn extract_oa_buttons_from_array(arr: &[Value], out: &mut Vec<OaCardButton>) {
                     .and_then(|nested| pick_action_url(nested.as_object()?, &["href", "url", "link"]))
             })
         });
-        if !out.iter().any(|b| b.label == label && b.url == url && b.action == action) {
-            out.push(OaCardButton { label, url, action });
+        if !out
+            .iter()
+            .any(|b| b.label == label && b.url == url && b.action == action)
+        {
+            out.push(OaCardButton {
+                label,
+                url,
+                action,
+                ..Default::default()
+            });
         }
     }
 }
@@ -8948,6 +9036,7 @@ pub fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Value>) -> 
             items: Vec::new(),
             buttons,
             zinstant_html_url: None,
+            zinstant_buttons_hidden: None,
         };
         return (!card.is_empty()).then_some(card);
     }
@@ -9103,6 +9192,7 @@ pub fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Value>) -> 
         items,
         buttons,
         zinstant_html_url,
+        zinstant_buttons_hidden: None,
     };
     if let (Some(t), Some(d)) = (card.title.as_deref(), card.description.as_deref()) {
         if t.trim() == d.trim() {
@@ -9173,48 +9263,151 @@ fn resolve_zinstant_click_url(raw: &str) -> Option<String> {
     None
 }
 
-fn parse_zinstant_attr_theme_urls(html: &str) -> std::collections::HashMap<String, String> {
-    let mut map = std::collections::HashMap::new();
-    let Some(start_tag) = html.find("<zinstant-attr-theme>") else {
-        return map;
+fn is_zinstant_query_action(action: &str) -> bool {
+    action == "action.query" || action.starts_with("action.query.")
+}
+
+fn parse_zinstant_attr_theme_actions(
+    html: &str,
+) -> std::collections::HashMap<String, OaCardButton> {
+    let mut actions = std::collections::HashMap::new();
+    let Some((_, tail)) = html.split_once("<zinstant-attr-theme>") else {
+        return actions;
     };
-    let json_start = start_tag + "<zinstant-attr-theme>".len();
-    let Some(rel_end) = html[json_start..].find("</zinstant-attr-theme>") else {
-        return map;
+    let Some((json, _)) = tail.split_once("</zinstant-attr-theme>") else {
+        return actions;
     };
-    let Ok(Value::Array(entries)) = serde_json::from_str::<Value>(&html[json_start..json_start + rel_end]) else {
-        return map;
+    let entries = match serde_json::from_str::<Value>(json) {
+        Ok(Value::Array(entries)) => entries,
+        Ok(entry @ Value::Object(_)) => vec![entry],
+        _ => return actions,
     };
-    for entry in entries {
-        let Some(obj) = entry.as_object() else {
-            continue;
-        };
-        for (class_name, attrs_val) in obj {
-            let Some(attrs) = attrs_val.as_object() else {
-                continue;
-            };
-            let url = attrs
-                .get("data-click-data")
-                .or_else(|| attrs.get("data-href"))
+    for entry in entries.iter().filter_map(Value::as_object) {
+        for (class, attrs) in entry {
+            let action = attrs.get("data-click-action").and_then(Value::as_str);
+            let click_data = attrs.get("data-click-data");
+            let url = click_data
                 .and_then(Value::as_str)
-                .and_then(resolve_zinstant_click_url);
-            if let Some(u) = url {
-                let base_class = class_name.split("--").next().unwrap_or(class_name);
-                map.entry(base_class.to_string()).or_insert(u);
+                .and_then(resolve_zinstant_click_url)
+                .or_else(|| {
+                    attrs
+                        .get("data-href")
+                        .and_then(Value::as_str)
+                        .and_then(resolve_zinstant_click_url)
+                });
+            let quick_reply = action
+                .filter(|a| is_zinstant_query_action(a))
+                .and_then(|a| {
+                    let raw = click_data?;
+                    let data = if let Some(text) = raw.as_str() {
+                        serde_json::from_str(text)
+                            .or_else(|_| serde_json::from_str(&decode_basic_html_entities(text)))
+                            .ok()?
+                    } else {
+                        raw.clone()
+                    };
+                    let query = data.get("query")?.as_str()?;
+                    let query_src = pick_str(&data, &["querySrc"])?.parse().ok()?;
+                    (!query.trim().is_empty()).then(|| OaQuickReply {
+                        query: query.to_owned(),
+                        query_src,
+                        hide_after: a.split('.').any(|part| part == "hide"),
+                    })
+                });
+            if action.is_some() || url.is_some() {
+                let base_class = class.split("--").next().unwrap_or(class);
+                let candidate = OaCardButton {
+                    label: String::new(),
+                    url,
+                    action: action.map(str::to_owned),
+                    quick_reply,
+                };
+                actions
+                    .entry(base_class.to_owned())
+                    .and_modify(|current: &mut OaCardButton| {
+                        if current.quick_reply.is_none()
+                            && (candidate.quick_reply.is_some()
+                                || (current.url.is_none() && candidate.url.is_some()))
+                        {
+                            *current = candidate.clone();
+                        }
+                    })
+                    .or_insert(candidate);
             }
         }
     }
-    map
+    actions
 }
 
-fn find_first_class_url(
+fn find_zinstant_class_action<'a>(
     tag: &str,
-    url_map: &std::collections::HashMap<String, String>,
-) -> Option<String> {
-    let classes = extract_html_attr(tag, "class")?;
-    for tok in classes.split_whitespace().rev() {
-        if let Some(url) = url_map.get(tok) {
-            return Some(url.clone());
+    actions: &'a std::collections::HashMap<String, OaCardButton>,
+) -> Option<&'a OaCardButton> {
+    extract_html_attr(tag, "class")?
+        .split_whitespace()
+        .rev()
+        .find_map(|class| actions.get(class.split("--").next().unwrap_or(class)))
+}
+
+fn zinstant_button_id(id: &str) -> bool {
+    id.starts_with("button_")
+        || id
+            .strip_prefix("btn.")
+            .and_then(|rest| rest.split('.').next())
+            .is_some_and(|index| !index.is_empty() && index.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Read the first paragraph within each button's own element.
+fn parse_zinstant_buttons(
+    html: &str,
+    actions: &std::collections::HashMap<String, OaCardButton>,
+) -> Vec<OaCardButton> {
+    let mut buttons = Vec::new();
+    for (offset, _) in html.match_indices('<') {
+        let tail = &html[offset..];
+        let Some((tag, rest)) = tail.split_once('>') else {
+            break;
+        };
+        let Some(id) = extract_html_attr(tag, "id").filter(|id| zinstant_button_id(id)) else {
+            continue;
+        };
+        let name = tag[1..].split_ascii_whitespace().next().unwrap_or("");
+        if !matches!(name, "div" | "button" | "a") {
+            continue;
+        }
+        let Some(label) = zinstant_button_label(rest, name) else {
+            continue;
+        };
+        let mut button = find_zinstant_class_action(tag, actions)
+            .cloned()
+            .unwrap_or_default();
+        if id.starts_with("btn.") && button.action.is_none() && button.url.is_none() {
+            continue;
+        }
+        button.label = label;
+        if !buttons.contains(&button) {
+            buttons.push(button);
+        }
+    }
+    buttons
+}
+
+fn zinstant_button_label(rest: &str, name: &str) -> Option<String> {
+    let close = format!("</{name}>");
+    let mut depth = 1;
+    for (offset, _) in rest.match_indices('<') {
+        let tail = &rest[offset..];
+        if tail.starts_with(close.as_str()) {
+            depth -= 1;
+            if depth == 0 {
+                return collect_p_paragraphs(&rest[..offset]).into_iter().next();
+            }
+        } else if tail[1..]
+            .strip_prefix(name)
+            .and_then(|s| s.as_bytes().first())
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'>')
+        {
+            depth += 1;
         }
     }
     None
@@ -9289,6 +9482,170 @@ fn extract_tag_inner_by_id(html: &str, id_attr: &str, close_tag: &str) -> Option
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+#[cfg(test)]
+mod zinstant_quick_reply_tests {
+    use super::*;
+
+    #[test]
+    fn parses_modern_buttons_with_or_without_legacy_buttons() {
+        let base = OaRichCard {
+            banner_thumb: Some("https://cdn.zadn.vn/banner.png".into()),
+            zinstant_html_url: Some("https://cdn.zadn.vn/card?data=html".into()),
+            ..Default::default()
+        };
+        let html = r#"
+            <div id="messages"><p>Chọn dịch vụ</p></div>
+            <div id="btn.0.2074665" class="button_style_3 first">
+                <div><p>Bảo Hành &amp; Hỗ Trợ</p></div>
+            </div>
+            <div class='button_style_3 second' id='btn.1.2074665'><p>Tiếp tục</p></div>
+            <div class="first" id="btn.2.2074665"></div><p>Not another button</p>
+            <div id="buttons"><div class="legacy" id="button_0"><p>Trang ch?</p></div></div>
+            <zinstant-attr-theme>[
+                {"first":{"data-click-action":"action.query.hide.v2","data-click-data":"{\"query\":\"baohanh & hotro\",\"querySrc\":17}"}},
+                {"second":{"data-click-action":"action.query","data-click-data":{"query":"continue","querySrc":"18"}}},
+                {"legacy--active":{"data-click-data":"{\"url\":\"https://example.com/\"}"}}
+            ]</zinstant-attr-theme>
+        "#;
+        assert!(base.needs_zinstant_hydrate());
+        let card = parse_zinstant_html(html, &base).unwrap();
+        assert_eq!(card.description.as_deref(), Some("Chọn dịch vụ"));
+        assert_eq!(card.buttons.len(), 3);
+        assert_eq!(card.buttons[0].label, "Bảo Hành & Hỗ Trợ");
+        let reply = card.buttons[0].quick_reply.as_ref().unwrap();
+        assert_eq!(reply.query, "baohanh & hotro");
+        assert_eq!(reply.query_src, 17);
+        assert!(reply.hide_after);
+        assert!(!card.buttons[1].quick_reply.as_ref().unwrap().hide_after);
+        assert_eq!(card.buttons[2].url.as_deref(), Some("https://example.com/"));
+        assert!(!card.needs_zinstant_hydrate());
+
+        let mut stored: OaRichCard = serde_json::from_value(json!({
+            "zinstant_html_url": "https://cdn.zadn.vn/card",
+            "buttons": [{"label": "Cũ", "action": "action.query.hide.v2"}]
+        }))
+        .unwrap();
+        assert!(stored.needs_zinstant_hydrate());
+        assert!(parse_zinstant_html(html, &stored).unwrap().richness() > stored.richness());
+        stored.zinstant_buttons_hidden = Some(true);
+        assert!(!stored.needs_zinstant_hydrate());
+    }
+
+    #[test]
+    fn query_payload_and_acknowledgement_match_zinstant() {
+        let action = OaQuickReply {
+            query: "Bảo hành".into(),
+            query_src: 17,
+            hide_after: true,
+        };
+        let dest = "9876543210123456789";
+        let tracking = "9007199254740993";
+        assert_eq!(
+            oa_action_query_payload("device", dest, false, tracking, &action),
+            json!({
+                "destType": 0, "destId": dest, "querySrc": 17, "queryData": "Bảo hành",
+                "trackingData": {"type": 0, "trackingMsgId": tracking}, "imei": "device",
+            })
+        );
+        assert_eq!(
+            oa_action_query_payload("device", dest, true, tracking, &action)["destType"],
+            1
+        );
+        assert!(check_oa_action_acknowledgement(&json!({"error_code":0,"data":""})).is_ok());
+        assert!(
+            check_oa_action_acknowledgement(&json!({"error_code":0,"data":{"error_code":-1}}))
+                .is_err()
+        );
+        assert!(
+            check_oa_action_acknowledgement(&json!({"error_code":0,"data":"invalid ciphertext"}))
+                .is_err()
+        );
+        assert!(check_oa_action_acknowledgement(&json!({})).is_err());
+    }
+
+    #[tokio::test]
+    async fn sends_encrypted_quick_reply_to_action_service() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut session = Session::new(false, false, false).unwrap();
+        session.domains.zinstant = format!("http://{}", listener.local_addr().unwrap());
+        let key = [41; 16];
+        session.secret_key = Some(key.to_vec());
+        let expected_path = format!("/api/action/query?{}", session.common_params());
+        let server = async {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut stream = BufReader::new(socket);
+            let mut line = String::new();
+            stream.read_line(&mut line).await.unwrap();
+            assert_eq!(line.trim_end(), format!("POST {expected_path} HTTP/1.1"));
+            let mut size = 0;
+            loop {
+                line.clear();
+                assert_ne!(stream.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    size = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; size];
+            stream.read_exact(&mut body).await.unwrap();
+            let request = reqwest::Url::parse(&format!(
+                "http://localhost/?{}",
+                String::from_utf8(body).unwrap()
+            ))
+            .unwrap();
+            let (name, encoded) = request.query_pairs().next().unwrap();
+            assert_eq!(name, "params");
+            let plaintext = crate::crypto::decode_aes(&key, &encoded).unwrap();
+            let payload: Value = serde_json::from_str(&plaintext).unwrap();
+            assert_eq!(payload["destType"], 0);
+            assert_eq!(payload["destId"], "9876543210123456789");
+            assert_eq!(payload["querySrc"], 17);
+            assert_eq!(payload["queryData"], "Bảo hành");
+            assert_eq!(payload["trackingData"]["trackingMsgId"], "9007199254740993");
+            let ciphertext =
+                crate::crypto::encode_aes(&key, r#"{"error_code":0,"data":{}}"#).unwrap();
+            let response = json!({"error_code":0,"data":ciphertext}).to_string();
+            stream.write_all(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len(),
+            ).as_bytes()).await.unwrap();
+        };
+        let message = ChatMessage {
+            id: "9007199254740993".into(),
+            ..Default::default()
+        };
+        let action = OaQuickReply {
+            query: "Bảo hành".into(),
+            query_src: 17,
+            hide_after: true,
+        };
+        let (_, result) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(
+                server,
+                send_oa_action_query(&session, "9876543210123456789", false, &message, &action)
+            )
+        })
+        .await
+        .unwrap();
+        result.unwrap();
+    }
+
+    #[test]
+    fn push_action_domain_comes_from_the_service_map() {
+        let mut domains = crate::session::Domains::default();
+        domains.apply_service_map(&json!({"push_act": [
+            "http://push-act.chat.zalo.me", "https://zalo.me.example.com",
+            "https://push-act.chat.zalo.me/"
+        ]}));
+        assert_eq!(domains.zinstant, "https://push-act.chat.zalo.me");
+    }
+}
+
 fn collect_p_paragraphs(slice: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -9320,7 +9677,7 @@ pub fn parse_zinstant_html(html: &str, base: &OaRichCard) -> Option<OaRichCard> 
     if html.trim().is_empty() {
         return None;
     }
-    let url_map = parse_zinstant_attr_theme_urls(html);
+    let actions = parse_zinstant_attr_theme_actions(html);
     let banner_thumb = extract_zinstant_banner_url(html);
     let title = extract_tag_inner_by_id(html, "title", "</p>")
         .or_else(|| extract_tag_inner_by_id(html, "title", "</div>"))
@@ -9335,7 +9692,9 @@ pub fn parse_zinstant_html(html: &str, base: &OaRichCard) -> Option<OaRichCard> 
         .and_then(|pos| {
             let start = html[..pos].rfind('<')?;
             let end = html[start..].find('>')? + start + 1;
-            find_first_class_url(&html[start..end], &url_map)
+            find_zinstant_class_action(&html[start..end], &actions)?
+                .url
+                .clone()
         });
 
     let messages_desc = html
@@ -9343,48 +9702,22 @@ pub fn parse_zinstant_html(html: &str, base: &OaRichCard) -> Option<OaRichCard> 
         .or_else(|| html.find("id='messages'"))
         .map(|pos| {
             let tail = &html[pos..];
-            let end_rel = tail
-                .find("id=\"messages_wmen\"")
-                .or_else(|| tail.find("id=\"buttons\""))
-                .or_else(|| tail.find("id=\"ReactionContainer\""))
-                .unwrap_or(tail.len());
+            let end_rel = [
+                "id=\"messages_wmen\"",
+                "id=\"buttons\"",
+                "id=\"ReactionContainer\"",
+                "id=\"btn.",
+                "id='btn.",
+            ]
+            .iter()
+            .filter_map(|marker| tail.find(marker))
+            .min()
+            .unwrap_or(tail.len());
             collect_p_paragraphs(&tail[..end_rel]).join("\n")
         })
         .filter(|s| !s.is_empty());
 
-    let mut buttons = Vec::new();
-    if let Some(btn_pos) = html.find("id=\"buttons\"").or_else(|| html.find("id='buttons'")) {
-        let tail = &html[btn_pos..];
-        let end_rel = tail
-            .find("id=\"buttons_wmen\"")
-            .or_else(|| tail.find("id=\"ReactionContainer\""))
-            .unwrap_or(tail.len());
-        let btn_slice = &tail[..end_rel];
-        let mut search = 0usize;
-        while let Some(b_rel) = btn_slice[search..].find("id=\"button_") {
-            let attr_pos = search + b_rel;
-            let tag_start = btn_slice[..attr_pos].rfind('<').unwrap_or(attr_pos);
-            let Some(tag_end_rel) = btn_slice[tag_start..].find('>') else {
-                break;
-            };
-            let btn_tag = &btn_slice[tag_start..tag_start + tag_end_rel + 1];
-            let block_start = tag_start + tag_end_rel + 1;
-            let next_btn = btn_slice[block_start..]
-                .find("id=\"button_")
-                .map_or(btn_slice.len(), |n| block_start + n);
-            let block = &btn_slice[block_start..next_btn];
-            let label = collect_p_paragraphs(block).into_iter().next().unwrap_or_default();
-            let btn_url = find_first_class_url(btn_tag, &url_map);
-            if !label.is_empty() && !buttons.iter().any(|b: &OaCardButton| b.label == label && b.url == btn_url) {
-                buttons.push(OaCardButton {
-                    label,
-                    url: btn_url,
-                    action: None,
-                });
-            }
-            search = next_btn;
-        }
-    }
+    let buttons = parse_zinstant_buttons(html, &actions);
 
     let mut updated = base.clone();
     if banner_thumb.is_some() {
@@ -9410,8 +9743,7 @@ pub fn parse_zinstant_html(html: &str, base: &OaRichCard) -> Option<OaRichCard> 
             updated.description = None;
         }
     }
-    (updated.richness() > base.richness() || updated.description != base.description)
-        .then_some(updated)
+    (updated != *base).then_some(updated)
 }
 
 fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
