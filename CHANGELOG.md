@@ -3,6 +3,13 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.34] - 2026-12-17
+
+- Thêm Chặn, Bỏ chặn và Hủy kết bạn. Quản lý danh sách đã chặn trong Cài đặt → Quyền riêng tư. ([#1](https://github.com/tuancris/zeplao/issues/1))
+- Hiển thị ảnh vừa gửi trong khung chat, kể cả ảnh gửi theo album. Giữ ảnh xem trước khi tin nhắn được cập nhật từ Zalo. ([#2](https://github.com/tuancris/zeplao/issues/2))
+- Cho phép từng hồ sơ ZepLao đăng ký khởi động cùng Windows, đồng thời khôi phục các kết nối nền của tài khoản đã lưu. ([#2](https://github.com/tuancris/zeplao/issues/2))
+- Hiển thị các nút có trong dữ liệu tin nhắn Zalo OA và mở liên kết được hỗ trợ. Một số thao tác OA chỉ có trên Zalo điện thoại. ([#2](https://github.com/tuancris/zeplao/issues/2))
+
 ## [1.1.33] - 2026-12-16
 
 - Nhật ký chỉ hiển thị bài đăng từ dữ liệu Nhật ký trên máy. Ảnh trò chuyện, ảnh đại diện và tiểu sử không còn được ghép thành bài đăng.
