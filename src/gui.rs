@@ -843,6 +843,26 @@ pub enum GuiEvent {
         online: Option<(bool, String)>,
         is_oa: bool,
     },
+    BlockedContactsLoaded {
+        uin: String,
+        request_id: u64,
+        result: Result<Vec<crate::chat::BlockedContact>, String>,
+    },
+    RelationshipControl {
+        uin: String,
+        change: crate::chat::RelationshipControl,
+    },
+    RelationshipChanged {
+        uin: String,
+        request_id: u64,
+        contact: crate::chat::BlockedContact,
+        action: crate::chat::RelationshipAction,
+        result: Result<(), String>,
+    },
+    ContactsLoaded {
+        uin: String,
+        ids: HashSet<String>,
+    },
     QuoteSent {
         client_message_id: String,
         thread_id: String,
@@ -2143,6 +2163,15 @@ pub struct ZaloGuiApp {
     dismissed_link_preview_for: String,
     friend_status_map: HashMap<String, crate::chat::FriendshipStatus>,
     checking_friend_status: HashSet<String>,
+    blocked_contacts: HashMap<String, crate::chat::BlockedContact>,
+    blocked_contacts_loading: bool,
+    blocked_contacts_reload_requested: bool,
+    blocked_contacts_loaded: bool,
+    blocked_contacts_error: Option<String>,
+    confirmed_friend_ids: Option<HashSet<String>>,
+    relationship_confirm: Option<(crate::chat::BlockedContact, crate::chat::RelationshipAction)>,
+    relationship_pending: Option<String>,
+    relationship_request_id: u64,
     group_posting_refresh: Option<GroupPostingRefresh>,
     group_members_map: HashMap<String, Vec<crate::chat::SidebarMember>>,
     fetching_group_members: HashSet<String>,
@@ -2622,6 +2651,15 @@ impl ZaloGuiApp {
             dismissed_link_preview_for: String::new(),
             friend_status_map: HashMap::new(),
             checking_friend_status: HashSet::new(),
+            blocked_contacts: HashMap::new(),
+            blocked_contacts_loading: false,
+            blocked_contacts_reload_requested: false,
+            blocked_contacts_loaded: false,
+            blocked_contacts_error: None,
+            confirmed_friend_ids: None,
+            relationship_confirm: None,
+            relationship_pending: None,
+            relationship_request_id: 0,
             group_posting_refresh: None,
             group_members_map: HashMap::new(),
             fetching_group_members: HashSet::new(),
@@ -2793,6 +2831,7 @@ impl ZaloGuiApp {
         if let Some(wtx) = WORKER_TX.get() {
             if is_logged_in {
                 let _ = wtx.send(WorkerCmd::RefreshThreads);
+                app.load_blocked_contacts();
             } else if !has_creds {
                 let _ = wtx.send(WorkerCmd::RequestQr);
             }
@@ -3305,6 +3344,10 @@ impl ZaloGuiApp {
         is_group: bool,
         state_label: String,
     ) {
+        if !is_group && self.blocked_contacts.contains_key(&partner_id) {
+            self.show_toast("Không thể gọi người dùng đã chặn.");
+            return;
+        }
         let can_cam = if is_video {
             self.probe_local_camera_readiness(true) == CameraReadiness::Ready
         } else {
@@ -3774,6 +3817,7 @@ impl ZaloGuiApp {
     /// Activate the application lock screen and close transient modals, popovers, and viewers.
     pub(super) fn lock_now(&mut self, ctx: &egui::Context) {
         self.app_locked = true;
+        self.relationship_confirm = None;
         self.incoming_popup = None;
         self.toast_notice = None;
         self.toast_reveal_path = None;
@@ -3952,6 +3996,7 @@ impl ZaloGuiApp {
     /// Reset UI session state shared across normal logout and forgot-passcode sign-out.
     fn reset_session_ui_after_logout(&mut self) {
         self.persist_threads_now();
+        self.reset_relationship_state();
         self.is_logged_in = false;
         self.user_name.clear();
         self.user_uin.clear();
@@ -3996,6 +4041,129 @@ impl ZaloGuiApp {
         self.incoming_popup = None;
         self.reaction_inbox = crate::reactions::ReactionInbox::default();
         self.publish_known_threads();
+    }
+
+    fn reset_relationship_state(&mut self) {
+        self.friend_status_map.clear();
+        self.checking_friend_status.clear();
+        self.user_online_map.clear();
+        self.blocked_contacts.clear();
+        self.blocked_contacts_loading = false;
+        self.blocked_contacts_reload_requested = false;
+        self.blocked_contacts_loaded = false;
+        self.blocked_contacts_error = None;
+        self.confirmed_friend_ids = None;
+        self.relationship_confirm = None;
+        self.relationship_pending = None;
+        self.relationship_request_id += 1;
+    }
+
+    fn load_blocked_contacts(&mut self) {
+        if self.user_uin.is_empty()
+            || self.blocked_contacts_loading
+            || self.relationship_pending.is_some()
+        {
+            return;
+        }
+        if let Some(tx) = WORKER_TX.get() {
+            self.relationship_request_id += 1;
+            self.blocked_contacts_loading = tx
+                .send(WorkerCmd::LoadBlockedContacts {
+                    uin: self.user_uin.clone(),
+                    request_id: self.relationship_request_id,
+                })
+                .is_ok();
+            if self.blocked_contacts_loading {
+                self.blocked_contacts_reload_requested = false;
+            }
+        }
+    }
+
+    fn list_contact_as_friend(&self, id: &str) -> bool {
+        use crate::chat::FriendshipStatus;
+        match self.friend_status_map.get(id) {
+            Some(FriendshipStatus::Friend) => true,
+            Some(
+                FriendshipStatus::Stranger
+                | FriendshipStatus::OutgoingPending
+                | FriendshipStatus::IncomingPending,
+            ) => false,
+            _ => self
+                .confirmed_friend_ids
+                .as_ref()
+                .is_none_or(|ids| ids.contains(id)),
+        }
+    }
+
+    fn update_contact_friendship(&mut self, id: &str, status: crate::chat::FriendshipStatus) {
+        use crate::chat::FriendshipStatus;
+        self.friend_status_map.insert(id.to_owned(), status);
+        if let Some(ids) = &mut self.confirmed_friend_ids {
+            match status {
+                FriendshipStatus::Friend => {
+                    ids.insert(id.to_owned());
+                }
+                FriendshipStatus::Stranger => {
+                    ids.remove(id);
+                }
+                _ => {}
+            }
+        }
+        if status == FriendshipStatus::Stranger {
+            self.feed_friend_profiles
+                .retain(|profile| profile.uid != id);
+        }
+        if let Some(profile) = self
+            .phone_lookup_result
+            .as_mut()
+            .filter(|profile| profile.user_id == id)
+        {
+            profile.friendship = status;
+        }
+    }
+
+    fn change_contact_relationship(
+        &mut self,
+        contact: crate::chat::BlockedContact,
+        action: crate::chat::RelationshipAction,
+    ) {
+        if self.user_uin.is_empty()
+            || self.blocked_contacts_loading
+            || self.relationship_pending.is_some()
+        {
+            return;
+        }
+        let id = contact.id.clone();
+        self.relationship_request_id += 1;
+        if WORKER_TX.get().is_some_and(|tx| {
+            tx.send(WorkerCmd::ChangeRelationship {
+                uin: self.user_uin.clone(),
+                request_id: self.relationship_request_id,
+                contact,
+                action,
+            })
+            .is_ok()
+        }) {
+            self.relationship_pending = Some(id);
+        } else {
+            self.show_toast("Không thể thực hiện thao tác. Vui lòng thử lại.");
+        }
+    }
+
+    fn suppress_blocked_contact_activity(&mut self) {
+        self.user_online_map
+            .retain(|id, _| !self.blocked_contacts.contains_key(id));
+        self.typing_map
+            .retain(|id, _| !self.blocked_contacts.contains_key(id));
+        self.forward_selected_ids
+            .retain(|id| !self.blocked_contacts.contains_key(id));
+        if self.active_call.as_ref().is_some_and(|call| {
+            !call.is_group && self.blocked_contacts.contains_key(&call.partner_id)
+        }) {
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::EndCall);
+            }
+        }
     }
 
     /// Clear active thread's unread badge and advance its read-point when focused (#146).
@@ -4123,6 +4291,7 @@ impl ZaloGuiApp {
                     // Đổi acc: flush note pending của acc cũ TRƯỚC khi đổi identity,
                     // rồi clear cache workspace để acc mới không thấy/đè state cũ.
                     if self.user_uin != uin {
+                        self.reset_relationship_state();
                         self.flush_group_note_pending();
                         self.group_note_drafts.clear();
                         self.group_note_loaded.clear();
@@ -4153,6 +4322,9 @@ impl ZaloGuiApp {
                     self.pending_add_account_uin = None;
                     self.user_name = name;
                     self.user_uin = uin;
+                    if !self.blocked_contacts_loaded {
+                        self.load_blocked_contacts();
+                    }
                     crate::account_manager::set_active_uin(&self.user_uin);
                     self.background_unread.remove(&self.user_uin);
                     if avatar.is_some() {
@@ -4719,12 +4891,14 @@ impl ZaloGuiApp {
                     // ở đây phòng trường hợp GUI còn draft treo chưa kịp lưu.
                     self.flush_group_note_pending();
                     self.persist_threads_now();
+                    self.reset_relationship_state();
                     self.is_logged_in = true;
                     self.login_in_progress = false;
                     self.qr_texture = None;
                     self.has_saved_credentials_cached = true;
                     self.pending_add_account_uin = None;
                     self.user_uin = uin;
+                    self.load_blocked_contacts();
                     crate::account_manager::set_active_uin(&self.user_uin);
                     self.background_unread.remove(&self.user_uin);
                     // Counts were keyed by the previous account's threads. Rebuild them
@@ -5405,6 +5579,9 @@ impl ZaloGuiApp {
                 }
                 GuiEvent::TypingEventsReceived(evs) => {
                     for ev in evs {
+                        if self.blocked_contacts.contains_key(&ev.thread_id) {
+                            continue;
+                        }
                         if ev.is_typing {
                             let name = if let Some(t) =
                                 self.threads.iter().find(|t| t.id == ev.thread_id)
@@ -5709,7 +5886,9 @@ impl ZaloGuiApp {
                         self.friend_status_map.remove(&user_id);
                     } else {
                         self.friend_status_map.insert(user_id.clone(), status);
-                        if let Some(onl) = online {
+                        if let Some(onl) =
+                            online.filter(|_| !self.blocked_contacts.contains_key(&user_id))
+                        {
                             self.user_online_map.insert(user_id.clone(), onl);
                         }
                         if let Some(ref mut prof) = self.phone_lookup_result {
@@ -5718,6 +5897,96 @@ impl ZaloGuiApp {
                             }
                         }
                     }
+                }
+                GuiEvent::BlockedContactsLoaded {
+                    uin,
+                    request_id,
+                    result,
+                } => {
+                    if self.user_uin != uin || self.relationship_request_id != request_id {
+                        continue;
+                    }
+                    self.blocked_contacts_loading = false;
+                    match result {
+                        Ok(contacts) => {
+                            let contacts: HashMap<_, _> = contacts
+                                .into_iter()
+                                .map(|contact| (contact.id.clone(), contact))
+                                .collect();
+                            for id in self
+                                .blocked_contacts
+                                .keys()
+                                .filter(|id| !contacts.contains_key(*id))
+                            {
+                                self.friend_status_map.remove(id);
+                            }
+                            self.blocked_contacts = contacts;
+                            self.blocked_contacts_loaded = true;
+                            self.blocked_contacts_error = None;
+                            self.suppress_blocked_contact_activity();
+                        }
+                        Err(error) => self.blocked_contacts_error = Some(error),
+                    }
+                    if self.blocked_contacts_reload_requested {
+                        self.load_blocked_contacts();
+                    }
+                }
+                GuiEvent::RelationshipControl { uin, change } => {
+                    use crate::chat::RelationshipControl;
+                    if self.user_uin != uin {
+                        continue;
+                    }
+                    match change {
+                        RelationshipControl::Friendship { id, status } => {
+                            self.update_contact_friendship(&id, status)
+                        }
+                        RelationshipControl::ReloadBlocklist => {
+                            self.blocked_contacts_reload_requested = true;
+                            self.load_blocked_contacts();
+                        }
+                    }
+                }
+                GuiEvent::ContactsLoaded { uin, ids } => {
+                    if self.user_uin == uin {
+                        self.confirmed_friend_ids = Some(ids);
+                    }
+                }
+                GuiEvent::RelationshipChanged {
+                    uin,
+                    request_id,
+                    contact,
+                    action,
+                    result,
+                } => {
+                    use crate::chat::{FriendshipStatus, RelationshipAction};
+                    if self.user_uin != uin || self.relationship_request_id != request_id {
+                        continue;
+                    }
+                    self.relationship_pending = None;
+                    if self.blocked_contacts_reload_requested {
+                        self.load_blocked_contacts();
+                    }
+                    if let Err(error) = result {
+                        self.show_toast(format!("Không thể cập nhật quan hệ: {error}"));
+                        continue;
+                    }
+                    let message = match action {
+                        RelationshipAction::Block => {
+                            self.blocked_contacts.insert(contact.id.clone(), contact);
+                            self.suppress_blocked_contact_activity();
+                            "Đã chặn người dùng."
+                        }
+                        RelationshipAction::Unblock => {
+                            self.blocked_contacts.remove(&contact.id);
+                            self.friend_status_map.remove(&contact.id);
+                            "Đã bỏ chặn người dùng."
+                        }
+                        RelationshipAction::Unfriend => {
+                            self.update_contact_friendship(&contact.id, FriendshipStatus::Stranger);
+                            "Đã hủy kết bạn."
+                        }
+                    };
+                    self.show_toast(message);
                 }
                 GuiEvent::PhoneLookupSuccess(res) => {
                     self.phone_lookup_loading = false;
@@ -5809,6 +6078,15 @@ impl ZaloGuiApp {
                     is_video,
                     is_group,
                 } => {
+                    if !is_group && self.blocked_contacts.contains_key(&caller_id) {
+                        if let Some(tx) = WORKER_TX.get() {
+                            let _ = tx.send(WorkerCmd::AnswerCall {
+                                accept: false,
+                                cam_start_off: false,
+                            });
+                        }
+                        continue;
+                    }
                     #[cfg(windows)]
                     self.restore_windows_tray(ctx);
                     let resolved_name = self
@@ -6113,7 +6391,10 @@ impl ZaloGuiApp {
                     self.feed_loading_timeline = false;
                     match res {
                         Ok((profiles, items)) => {
-                            self.feed_friend_profiles = profiles;
+                            self.feed_friend_profiles = profiles
+                                .into_iter()
+                                .filter(|profile| self.list_contact_as_friend(&profile.uid))
+                                .collect();
                             self.feed_items = items;
                         }
                         Err(e) => {

@@ -4487,6 +4487,10 @@ impl CallBridge {
                                         .and_then(Value::as_i64)
                                         == Some(1);
                                 let is_group = act == "group_request" || call_type >= 5;
+                                if !is_group && session.lock().await.is_contact_blocked(&caller_id)
+                                {
+                                    continue;
+                                }
                                 let group_id_str = data
                                     .get("groupId")
                                     .or_else(|| media.get("groupId"))

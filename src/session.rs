@@ -572,6 +572,7 @@ pub struct Session {
     pub session_key: Option<String>,
     pub zpw_sek: Option<String>,
     pub login: Option<LoginInfo>,
+    blocked_contacts: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
     /// Draw commands in front of the user so they can be reproduced by hand.
     pub verbose: bool,
     /// Append every exchange (pretty-printed) to `dump/<n>-<slug>.json`.
@@ -775,6 +776,7 @@ impl Session {
             session_key: None,
             zpw_sek: None,
             login: None,
+            blocked_contacts: Arc::default(),
             verbose,
             dump,
             dump_raw,
@@ -784,6 +786,23 @@ impl Session {
             last_renew_at: None,
             session_end_ts: None,
         })
+    }
+
+    pub(crate) fn is_contact_blocked(&self, id: &str) -> bool {
+        self.blocked_contacts.read().unwrap().contains(id)
+    }
+
+    pub(crate) fn replace_blocked_contacts(&self, ids: impl IntoIterator<Item = String>) {
+        *self.blocked_contacts.write().unwrap() = ids.into_iter().collect();
+    }
+
+    pub(crate) fn set_contact_blocked(&self, id: &str, blocked: bool) {
+        let mut ids = self.blocked_contacts.write().unwrap();
+        if blocked {
+            ids.insert(id.to_owned());
+        } else {
+            ids.remove(id);
+        }
     }
 
     /// Configure or clear the HTTP/HTTPS/SOCKS5 proxy for this session, rebuilding the underlying
@@ -1068,6 +1087,7 @@ impl Session {
     /// Clear all session credentials, tokens, keys, and cookies.
     pub fn logout(&mut self) {
         self.login = None;
+        self.blocked_contacts = Arc::default();
         self.zpw_sek = None;
         self.refresh_token = None;
         self.last_renew_at = None;
@@ -1186,6 +1206,11 @@ impl Session {
             }
         }
 
+        if self.login.as_ref().map(|login| &login.uin)
+            != saved.login.as_ref().map(|login| &login.uin)
+        {
+            self.blocked_contacts = Arc::default();
+        }
         self.login = saved.login;
 
         if let Some(s) = sek {

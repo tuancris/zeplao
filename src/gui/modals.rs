@@ -1683,6 +1683,113 @@ impl ZaloGuiApp {
             self.phone_modal_open = false;
         }
     }
+    fn render_blocked_contacts(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, width: f32) {
+        ui.add_space(14.0);
+        ui.label(
+            RichText::new("Người dùng đã chặn")
+                .color(pal.text_primary)
+                .size(13.5)
+                .strong(),
+        );
+        ui.add_space(6.0);
+        settings_card_frame(pal).show(ui, |ui| {
+            ui.set_min_width(width);
+            ui.set_max_width(width);
+            let busy = self.blocked_contacts_loading || self.relationship_pending.is_some();
+            if ui
+                .add_enabled(!busy, egui::Button::new("Làm mới danh sách"))
+                .clicked()
+            {
+                self.load_blocked_contacts();
+            }
+            if self.blocked_contacts_loading {
+                ui.label("Đang tải danh sách…");
+            } else if let Some(error) = &self.blocked_contacts_error {
+                ui.label(format!("Không thể tải danh sách đã chặn: {error}"));
+            } else if self.blocked_contacts_loaded && self.blocked_contacts.is_empty() {
+                ui.label("Bạn chưa chặn người dùng nào.");
+            }
+            let mut contacts: Vec<_> = self.blocked_contacts.values().collect();
+            contacts
+                .sort_by_cached_key(|contact| (fold_vn_search(&contact.name), contact.id.clone()));
+            let mut unblock = None;
+            for contact in contacts {
+                ui.push_id(&contact.id, |ui| {
+                    ui.horizontal(|ui| {
+                        let (avatar_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+                        paint_user_avatar(
+                            ui.painter(),
+                            avatar_rect.center(),
+                            15.0,
+                            &contact.name,
+                            false,
+                            contact.avatar.as_deref(),
+                            &self.sticker_textures,
+                            &mut self.loading_stickers,
+                        );
+                        let button = egui::Button::new(
+                            if self.relationship_pending.as_ref() == Some(&contact.id) {
+                                "Đang cập nhật…"
+                            } else {
+                                "Bỏ chặn"
+                            },
+                        );
+                        if ui.add_enabled(!busy, button).clicked() {
+                            unblock = Some(contact.clone());
+                        }
+                        ui.add(egui::Label::new(&contact.name).truncate())
+                            .on_hover_text(&contact.name);
+                    });
+                });
+            }
+            if let Some(contact) = unblock {
+                self.change_contact_relationship(contact, crate::chat::RelationshipAction::Unblock);
+            }
+        });
+    }
+
+    pub(super) fn render_relationship_confirm(&mut self, ctx: &egui::Context) {
+        use crate::chat::RelationshipAction;
+        let Some((contact, action)) = self.relationship_confirm.clone() else {
+            return;
+        };
+        let (title, prompt) = match action {
+            RelationshipAction::Block => (
+                "Chặn người dùng",
+                format!("Bạn muốn chặn {}?", contact.name),
+            ),
+            RelationshipAction::Unfriend => (
+                "Hủy kết bạn",
+                format!("Bạn muốn hủy kết bạn với {}?", contact.name),
+            ),
+            RelationshipAction::Unblock => return,
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new(title)
+            .id(Id::new("relationship_confirm"))
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.set_max_width(320.0);
+                ui.label(prompt);
+                ui.horizontal(|ui| {
+                    cancel = ui.button("Quay lại").clicked();
+                    confirm = ui.button(title).clicked();
+                });
+            });
+        if confirm {
+            self.change_contact_relationship(contact, action);
+        }
+        if confirm || cancel || !open || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
+            self.relationship_confirm = None;
+        }
+    }
+
     pub(super) fn render_settings_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         if !self.settings_modal_open {
             self.app_lock_ui.reset_settings_drafts();
@@ -2470,6 +2577,7 @@ impl ZaloGuiApp {
                                         }
                                         SettingsTab::Privacy => {
                                             lock_now_requested |= self.render_privacy_app_lock_section(ui, ctx, pal);
+                                            self.render_blocked_contacts(ui, pal, card_w);
                                             ui.add_space(14.0);
                                             ui.label(RichText::new("Cá nhân").color(pal.text_primary).size(13.5).strong());
                                             ui.add_space(6.0);
@@ -9687,6 +9795,9 @@ impl ZaloGuiApp {
             .threads
             .iter()
             .filter_map(|t| {
+                if !t.is_group && self.blocked_contacts.contains_key(&t.id) {
+                    return None;
+                }
                 let hidden_locked = self.is_thread_hidden(&t.id, t.presentation.hidden)
                     && !self.unlocked_hidden_threads.contains(&t.id);
                 if hidden_locked {
@@ -12033,6 +12144,8 @@ impl ZaloGuiApp {
                                                 .iter()
                                                 .filter(|t| {
                                                     t.is_group == want_group
+                                                        && (want_group
+                                                            || self.list_contact_as_friend(&t.id))
                                                         && !t.name.contains("Cloud của tôi")
                                                         && matches_vn_query(
                                                             &t.name, &q_low, &q_fold,

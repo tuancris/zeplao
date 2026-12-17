@@ -2,7 +2,7 @@
 //!
 //! Notes: `re-notes/02_chat_data.md`.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde_json::{json, Value};
 
 use crate::session::{obj, Session};
@@ -2110,12 +2110,12 @@ pub async fn get_friends(s: &Session) -> Result<Vec<Thread>> {
         Value::Object(o) if o.contains_key("friends") => o["friends"]
             .as_array()
             .map(|a| a.iter().filter_map(parse_thread).collect())
-            .unwrap_or_default(),
+            .context("Danh sách bạn bè từ Zalo không hợp lệ")?,
         Value::Object(o) if o.get("data").and_then(Value::as_array).is_some() => o["data"]
             .as_array()
             .map(|a| a.iter().filter_map(parse_thread).collect())
             .unwrap_or_default(),
-        _ => Vec::new(),
+        _ => anyhow::bail!("Không đọc được danh sách bạn bè từ Zalo"),
     };
 
     // If Cloud của tôi (send2me) is available, place it at the top
@@ -2429,6 +2429,7 @@ pub(crate) async fn send_message_with_client_id(
     text: &str,
     now: u64,
 ) -> Result<Value> {
+    ensure_contact_can_interact(s, to_id, false)?;
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -3153,6 +3154,7 @@ pub async fn send_attachment_in_layout(
     is_original_hd: bool,
     layout: Option<&MediaGroupLayout>,
 ) -> Result<(Value, ChatMessage)> {
+    ensure_contact_can_interact(s, to_id, is_group)?;
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -3701,6 +3703,7 @@ pub async fn send_voice_message(
     mime: &str,
     duration_secs: u64,
 ) -> Result<(Value, ChatMessage)> {
+    ensure_contact_can_interact(s, to_id, is_group)?;
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -4335,6 +4338,7 @@ pub async fn send_link_message_with_client_id(
     is_group: bool,
     now: u64,
 ) -> Result<Value> {
+    ensure_contact_can_interact(s, to_id, is_group)?;
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -4489,6 +4493,7 @@ pub(crate) async fn send_sticker_with_client_id(
     is_group: bool,
     now: u64,
 ) -> Result<Value> {
+    ensure_contact_can_interact(s, to_id, is_group)?;
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -6001,6 +6006,7 @@ pub(crate) async fn send_quote_message_with_client_id(
     is_group: bool,
     now: u64,
 ) -> Result<Value> {
+    ensure_contact_can_interact(s, to_id, is_group)?;
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -6230,6 +6236,7 @@ pub async fn forward_message_with_client_id(
     msg: &ChatMessage,
     now: u64,
 ) -> Result<Value> {
+    ensure_contact_can_interact(s, target_id, target_is_group)?;
     if let Some(sid) = msg.sticker_id {
         if sid > 0 {
             let cid = msg.sticker_cate_id.unwrap_or(0);
@@ -6461,6 +6468,7 @@ pub async fn send_reaction(
     msg: &ChatMessage,
     reaction: &str,
 ) -> Result<Value> {
+    ensure_contact_can_interact(s, to_id, is_group)?;
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -10458,6 +10466,256 @@ pub enum FriendshipStatus {
     Stranger,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationshipAction {
+    Block,
+    Unblock,
+    Unfriend,
+}
+
+pub enum RelationshipControl {
+    Friendship {
+        id: String,
+        status: FriendshipStatus,
+    },
+    ReloadBlocklist,
+}
+
+pub(crate) fn extract_relationship_controls(
+    data: &Value,
+) -> impl Iterator<Item = RelationshipControl> + '_ {
+    data.get("controls")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|control| {
+            let content = control.get("content")?;
+            if content.get("act_type").and_then(Value::as_str) != Some("fr") {
+                return None;
+            }
+            let status = match content.get("act").and_then(Value::as_str)? {
+                "add" => FriendshipStatus::Friend,
+                "remove" => FriendshipStatus::Stranger,
+                "block" | "unblock" => return Some(RelationshipControl::ReloadBlocklist),
+                _ => return None,
+            };
+            let id = pick_str(content, &["data"])?;
+            let id = id.trim().trim_matches('"');
+            (!id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())).then(|| {
+                RelationshipControl::Friendship {
+                    id: id.to_owned(),
+                    status,
+                }
+            })
+        })
+}
+
+pub(crate) fn ensure_contact_can_interact(s: &Session, id: &str, is_group: bool) -> Result<()> {
+    anyhow::ensure!(
+        is_group || !s.is_contact_blocked(id),
+        "Người dùng này đã bị chặn"
+    );
+    Ok(())
+}
+
+impl RelationshipAction {
+    fn endpoint(self) -> &'static str {
+        match self {
+            Self::Block => "/api/friend/block",
+            Self::Unblock => "/api/friend/unblock",
+            Self::Unfriend => "/api/friend/remove",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockedContact {
+    pub id: String,
+    pub name: String,
+    pub avatar: Option<String>,
+}
+
+// The block, unblock and remove operations use the same encrypted fid/imei payload
+// in zca-js. An unreadable or missing acknowledgement must not change the UI.
+pub async fn change_relationship(s: &Session, id: &str, action: RelationshipAction) -> Result<()> {
+    let login = s.login.as_ref().context("Chưa đăng nhập")?;
+    anyhow::ensure!(
+        !id.is_empty() && id != login.uin && id != login.send2me_id,
+        "Người dùng không hợp lệ"
+    );
+    let params = s.encoded_params(&json!({ "fid": id, "imei": s.imei }))?;
+    let path = format!("{}?{}", action.endpoint(), s.common_params());
+    let raw = s
+        .post_endpoint_form("friend", &path, format!("params={params}"))
+        .await?;
+    let response = s.maybe_decrypt(raw, s.session_key_bytes()).await;
+    relationship_response_data(&response)?;
+    match action {
+        RelationshipAction::Block => s.set_contact_blocked(id, true),
+        RelationshipAction::Unblock => s.set_contact_blocked(id, false),
+        RelationshipAction::Unfriend => {}
+    }
+    Ok(())
+}
+
+fn relationship_response_data(mut response: &Value) -> Result<&Value> {
+    loop {
+        match response.get("error_code").and_then(Value::as_i64) {
+            Some(0) => {}
+            Some(code) => anyhow::bail!("Zalo trả về lỗi {code}"),
+            None => anyhow::bail!("Phản hồi từ Zalo không hợp lệ"),
+        }
+        let data = response
+            .get("data")
+            .context("Phản hồi từ Zalo thiếu dữ liệu")?;
+        if data.get("error_code").is_some() {
+            response = data;
+        } else {
+            anyhow::ensure!(
+                data.as_str().is_none_or(str::is_empty),
+                "Không đọc được phản hồi từ Zalo"
+            );
+            return Ok(data);
+        }
+    }
+}
+
+fn parse_blocked_contacts(response: &Value) -> Result<(Vec<BlockedContact>, bool)> {
+    let data = relationship_response_data(response)?;
+    let profiles = data
+        .get("profiles")
+        .and_then(Value::as_array)
+        .context("Phản hồi thiếu danh sách người dùng đã chặn")?;
+    let contacts = profiles
+        .iter()
+        .map(|profile| {
+            let id = pick_str(profile, &["userId", "uid", "id", "friendId", "fid"])
+                .filter(|id| !id.is_empty())
+                .context("Danh sách người dùng đã chặn chứa mục không hợp lệ")?;
+            let name = pick_str(
+                profile,
+                &["displayName", "zaloName", "display_name", "name"],
+            )
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| id.clone());
+            let avatar = pick_str(profile, &["avatar", "avt", "profile_avatar"]);
+            Ok(BlockedContact { id, name, avatar })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let has_more = data.get("hasMore").is_some_and(|value| {
+        value.as_bool().or_else(|| value.as_i64().map(|n| n != 0)) == Some(true)
+    });
+    Ok((contacts, has_more))
+}
+
+/// Fetch all pages from the Zalo Web blocklist V2 (command 11429).
+pub async fn get_blocked_contacts(s: &Session) -> Result<Vec<BlockedContact>> {
+    anyhow::ensure!(s.login.is_some(), "Chưa đăng nhập");
+    let mut contacts = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut page = 1;
+    loop {
+        let params = s.encoded_params(&json!({ "page": page, "count": 50, "avatar": 120 }))?;
+        let path = format!(
+            "/api/friend/blocklistv2?{}&params={params}",
+            s.common_params()
+        );
+        let raw = s.get_endpoint("friend", &path).await?;
+        let response = s.maybe_decrypt(raw, s.session_key_bytes()).await;
+        let (entries, has_more) = parse_blocked_contacts(&response)?;
+        let previous_count = contacts.len();
+        contacts.extend(
+            entries
+                .into_iter()
+                .filter(|entry| seen.insert(entry.id.clone())),
+        );
+        if !has_more {
+            s.replace_blocked_contacts(contacts.iter().map(|entry| entry.id.clone()));
+            return Ok(contacts);
+        }
+        anyhow::ensure!(
+            contacts.len() > previous_count,
+            "Không thể tải các trang tiếp theo của danh sách đã chặn"
+        );
+        page += 1;
+    }
+}
+
+#[cfg(test)]
+mod relationship_tests {
+    use super::*;
+
+    #[test]
+    fn relationship_acknowledgement_surfaces_failure() {
+        assert!(relationship_response_data(&json!({"error_code": 0, "data": ""})).is_ok());
+        for payload in [
+            json!({"error_code": 114, "data": null}),
+            json!({"error_code": 0, "data": {"error_code": 114, "data": null}}),
+            json!({"error_code": 0, "data": "unreadable"}),
+            json!({"error_code": 0}),
+        ] {
+            assert!(relationship_response_data(&payload).is_err());
+        }
+    }
+
+    #[test]
+    fn relationship_blocklist_parses_profiles_and_pagination() {
+        let response = json!({"error_code": 0, "data": {"profiles": [
+            {"userId": "7000000000000000001", "displayName": "An", "avatar": "https://example.com/an"},
+            {"uid": 7000000000000000002u64},
+        ], "hasMore": 1}});
+        let (contacts, has_more) = parse_blocked_contacts(&response).unwrap();
+        assert_eq!(contacts[0].name, "An");
+        assert_eq!(contacts[1].id, "7000000000000000002");
+        assert_eq!(contacts[1].name, contacts[1].id);
+        assert!(has_more);
+        assert!(
+            parse_blocked_contacts(&json!({"error_code": 0, "data": {"profiles": [{}]}})).is_err()
+        );
+        assert_eq!(
+            parse_blocked_contacts(
+                &json!({"error_code": 0, "data": {"profiles": [], "hasMore": 0}})
+            )
+            .unwrap(),
+            (vec![], false)
+        );
+    }
+
+    #[test]
+    fn relationship_blocks_only_direct_contact_and_isolated_session() {
+        let session = Session::new(false, false, false).unwrap();
+        let shared = session.clone();
+        session.set_contact_blocked("42", true);
+        assert!(ensure_contact_can_interact(&shared, "42", false).is_err());
+        assert!(ensure_contact_can_interact(&shared, "42", true).is_ok());
+        assert!(ensure_contact_can_interact(&shared, "43", false).is_ok());
+        let mut next = session.clone();
+        next.logout();
+        assert!(ensure_contact_can_interact(&next, "42", false).is_ok());
+        assert!(ensure_contact_can_interact(&shared, "42", false).is_err());
+        session.set_contact_blocked("42", false);
+        assert!(ensure_contact_can_interact(&shared, "42", false).is_ok());
+    }
+
+    #[test]
+    fn relationship_controls_distinguish_friend_and_group_events() {
+        let data = json!({"controls": [
+            {"content": {"act_type": "fr", "act": "remove", "data": "7000000000000000001"}},
+            {"content": {"act_type": "group", "act": "remove", "data": "3"}},
+            {"content": {"act_type": "fr", "act": "unblock", "data": "4"}},
+        ]});
+        let mut controls = extract_relationship_controls(&data);
+        assert!(
+            matches!(controls.next(), Some(RelationshipControl::Friendship { id, status: FriendshipStatus::Stranger }) if id == "7000000000000000001")
+        );
+        assert!(matches!(
+            controls.next(),
+            Some(RelationshipControl::ReloadBlocklist)
+        ));
+        assert!(controls.next().is_none());
+    }
+}
+
 /// Parse `/api/friend/reqstatus` (`cmd 11430`) JSON into `FriendshipStatus`
 /// (`compact-app-pc.js:8351970`: `is_friend`, `is_requested` = I requested you, `is_requesting` = you requested me).
 pub fn parse_friendship_status_response(resp: &Value) -> FriendshipStatus {
@@ -10596,7 +10854,7 @@ pub async fn get_friend_request_status(s: &Session, fid: &str) -> Result<Value> 
 /// Query `/api/social/profile/lastOnline` (`cmd 12090`) and return `(is_online, label)`
 /// matching Zalo PC's `getLastActiveText` (`user_active_time = 5 minutes`).
 pub async fn get_user_online_status(s: &Session, uid: &str) -> Result<(bool, String)> {
-    if s.login.is_none() || uid.trim().is_empty() {
+    if s.login.is_none() || uid.trim().is_empty() || s.is_contact_blocked(uid) {
         return Ok((false, String::new()));
     }
     let body = obj(&[
@@ -11806,6 +12064,7 @@ pub async fn send_typing(s: &Session, to_id: &str, is_group: bool) -> Result<Val
 /// Send a real-time "is typing" indicator to a 1-1 contact (`cmd 11144`, `/api/message/typing`)
 /// or a group (`cmd 11196`, `/api/group/typing`), unless blocked by `block_typing`.
 pub async fn send_typing_indicator(s: &Session, thread_id: &str, is_group: bool) -> Result<Value> {
+    ensure_contact_can_interact(s, thread_id, is_group)?;
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -11856,6 +12115,7 @@ pub async fn send_seen_v2(
     is_group: bool,
     last_msg_id: &str,
 ) -> Result<Value> {
+    ensure_contact_can_interact(s, thread_id, is_group)?;
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }

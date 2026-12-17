@@ -692,6 +692,16 @@ pub enum WorkerCmd {
     CheckFriendStatus {
         user_id: String,
     },
+    LoadBlockedContacts {
+        uin: String,
+        request_id: u64,
+    },
+    ChangeRelationship {
+        uin: String,
+        request_id: u64,
+        contact: crate::chat::BlockedContact,
+        action: crate::chat::RelationshipAction,
+    },
     AcceptFriend {
         user_id: String,
         user_name: String,
@@ -1876,6 +1886,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 .payload
                                                 .get("data")
                                                 .unwrap_or(&ev.payload);
+                                            for change in crate::chat::extract_relationship_controls(data_node) {
+                                                let _ = gui_tx_ws.send(GuiEvent::RelationshipControl {
+                                                    uin: ws_uin.clone(), change,
+                                                });
+                                            }
                                             for voip_ev in
                                                 crate::call::extract_voip_controls(data_node)
                                             {
@@ -3103,6 +3118,10 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let mut errors = Vec::new();
                                     match crate::chat::get_friends(&s).await {
                                         Ok(friends) => {
+                                            let _ = gui_tx_clone.send(GuiEvent::ContactsLoaded {
+                                                uin: refresh_uin.clone(),
+                                                ids: friends.iter().map(|friend| friend.id.clone()).collect(),
+                                            });
                                             for ft in friends {
                                                 if let Some(ex) = list.iter_mut().find(|t| t.id == ft.id) {
                                                     crate::chat::adopt_thread_name(
@@ -5062,6 +5081,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             is_video,
                             is_group,
                         } => {
+                            if !is_group && session.lock().await.is_contact_blocked(&partner_id) {
+                                let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
+                                let _ = gui_tx.send(GuiEvent::StatusUpdate("Không thể gọi người dùng đã chặn.".into()));
+                                continue;
+                            }
                             let kind_label = if is_video { "Gọi video" } else { "Gọi thoại" };
                             call_bridge.make_call(
                                 &partner_id,
@@ -5123,6 +5147,28 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                         is_oa,
                                     });
                                     ctx_clone.request_repaint();
+                                }
+                            });
+                        }
+                        WorkerCmd::LoadBlockedContacts { uin, request_id } => {
+                            let s = session.lock().await.clone();
+                            let tx = gui_tx.clone();
+                            tokio::spawn(async move {
+                                if s.login.as_ref().is_some_and(|login| login.uin == uin) {
+                                    let result = crate::chat::get_blocked_contacts(&s)
+                                        .await.map_err(|error| error.to_string());
+                                    let _ = tx.send(GuiEvent::BlockedContactsLoaded { uin, request_id, result });
+                                }
+                            });
+                        }
+                        WorkerCmd::ChangeRelationship { uin, request_id, contact, action } => {
+                            let s = session.lock().await.clone();
+                            let tx = gui_tx.clone();
+                            tokio::spawn(async move {
+                                if s.login.as_ref().is_some_and(|login| login.uin == uin) {
+                                    let result = crate::chat::change_relationship(&s, &contact.id, action)
+                                        .await.map_err(|error| error.to_string());
+                                    let _ = tx.send(GuiEvent::RelationshipChanged { uin, request_id, contact, action, result });
                                 }
                             });
                         }

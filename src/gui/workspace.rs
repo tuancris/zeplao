@@ -3399,7 +3399,9 @@ impl ZaloGuiApp {
                                             .unwrap_or(crate::chat::FriendshipStatus::Unknown)
                                     };
                                     let d_onl = self.user_online_map.get(d_id);
-                                    let (sub_txt, sub_col): (String, Color32) = if d_is_group {
+                                    let (sub_txt, sub_col): (String, Color32) = if !d_is_group && self.blocked_contacts.contains_key(d_id) {
+                                        ("Đã chặn".into(), pal.warning)
+                                    } else if d_is_group {
                                         ("Nhóm đang hoạt động".into(), pal.accent_online)
                                     } else if d_is_cloud {
                                         ("Lưu trữ đám mây cá nhân".into(), pal.primary_hover)
@@ -5501,6 +5503,31 @@ impl ZaloGuiApp {
                             .show(ui, |ui| {
                                 let danger_col = Color32::from_rgb(220, 38, 38);
 
+                                if !d_is_group && !selected_is_oa && d_id != &self.user_uin
+                                    && !d_name.contains("Cloud của tôi")
+                                    && !crate::chat::is_system_or_oa_thread(d_id, d_name)
+                                {
+                                    let blocked = self.blocked_contacts.contains_key(d_id);
+                                    let enabled = self.relationship_pending.is_none() && !self.blocked_contacts_loading;
+                                    let contact = crate::chat::BlockedContact {
+                                        id: d_id.clone(), name: d_name.clone(), avatar: d_ava.clone(),
+                                    };
+                                    let block_button = if blocked { "Bỏ chặn" } else { "Chặn người dùng" };
+                                    if ui.add_enabled(enabled, egui::Button::new(block_button)).clicked() {
+                                        if blocked {
+                                            self.change_contact_relationship(contact.clone(), crate::chat::RelationshipAction::Unblock);
+                                        } else {
+                                            self.relationship_confirm = Some((contact.clone(), crate::chat::RelationshipAction::Block));
+                                        }
+                                    }
+                                    if self.friend_status_map.get(d_id) == Some(&crate::chat::FriendshipStatus::Friend)
+                                        && ui.add_enabled(enabled, egui::Button::new("Hủy kết bạn")).clicked()
+                                    {
+                                        self.relationship_confirm = Some((contact, crate::chat::RelationshipAction::Unfriend));
+                                    }
+                                    ui.add_space(8.0);
+                                }
+
                                 let rep_resp = ui
                                     .horizontal(|ui| {
                                         let (warn_r, _) = ui.allocate_exact_size(
@@ -5840,6 +5867,7 @@ impl ZaloGuiApp {
                         && !is_cloud_thread
                         && !self.user_uin.is_empty()
                         && thread_id == self.user_uin;
+                    let contact_blocked = !is_group && self.blocked_contacts.contains_key(&thread_id);
                     if !is_group
                         && !is_cloud_thread
                         && !is_system_thread
@@ -5903,7 +5931,7 @@ impl ZaloGuiApp {
                                 ui.add_space(6.0);
                                 // Reserve room for the right-hand action cluster so the name/tag
                                 // block can never be overlapped by the call buttons.
-                                let show_calls = !is_cloud_thread && !is_system_thread && !is_self_thread;
+                                let show_calls = !contact_blocked && !is_cloud_thread && !is_system_thread && !is_self_thread;
                                 let actions_w = compute_chat_header_actions_width_exact(header_narrow, show_calls);
                                 let left_info_w =
                                     (ui.available_width() - actions_w).max(24.0);
@@ -5930,7 +5958,9 @@ impl ZaloGuiApp {
                                             );
                                             if !header_compact && left_info_w > 170.0 {
                                                 let (tag_lbl, tag_fg, tag_bg, tag_stroke) =
-                                                    if is_cloud_thread {
+                                                    if contact_blocked {
+                                                        ("Đã chặn".to_string(), pal.warning, pal.soft_tint(pal.warning), pal.soft_stroke(pal.warning))
+                                                    } else if is_cloud_thread {
                                                         (
                                                             "Đám mây".to_string(),
                                                             pal.primary_hover,
@@ -6015,7 +6045,9 @@ impl ZaloGuiApp {
                                                 .map(|(_, until)| *until > std::time::Instant::now())
                                                 .unwrap_or(false);
                                         let (sub_status_lbl, sub_status_col): (String, Color32) =
-                                            if is_typing_now {
+                                            if contact_blocked {
+                                                ("Đã chặn người dùng".into(), pal.text_secondary)
+                                            } else if is_typing_now {
                                                 let who = self.typing_map.get(&thread_id).map(|(w, _)| w.as_str()).unwrap_or("Đang");
                                                 (format!("✍ {who} đang soạn thảo…"), pal.primary)
                                             } else if is_group {
@@ -6422,7 +6454,7 @@ impl ZaloGuiApp {
                             });
                         });
                     // 1a. Stranger / Pending Friend Request Banner (matching Zalo PC's top relationship bar)
-                    if !is_group
+                    if !contact_blocked && !is_group
                         && !is_cloud_thread
                         && !is_system_thread
                         && !is_self_thread
@@ -6955,7 +6987,7 @@ impl ZaloGuiApp {
                             });
                     }
 
-                    let posting_restricted = is_group && group_posting_restricted
+                    let posting_restricted = contact_blocked || is_group && group_posting_restricted
                         .or_else(|| {
                             self.threads
                                 .get(self.selected_thread_index)?
@@ -7185,7 +7217,7 @@ impl ZaloGuiApp {
                         .clamp(1, 5);
                     let composer_extra_h = if posting_restricted { 0.0 } else { (composer_lines.saturating_sub(1) as f32) * 20.0 };
                     let base_composer_h = if posting_restricted { 64.0 } else { 108.0 };
-                    let composer_height_id = ui.make_persistent_id(("chat_composer_height", &thread_id));
+                    let composer_height_id = ui.make_persistent_id(("chat_composer_height", &thread_id, posting_restricted));
                     let fallback_height = base_composer_h + composer_extra_h + picker_reserve;
                     let measured_height = ctx.data(|data| data.get_temp::<f32>(composer_height_id));
                     let msg_area_height = compute_chat_stream_height(
@@ -8097,12 +8129,22 @@ impl ZaloGuiApp {
                             .stroke(Stroke::new(1.0_f32, pal.border))
                             .show(ui, |ui| {
                                 ui.vertical_centered(|ui| {
-                                    let notice = if self.settings.language == "English" {
+                                    let notice = if contact_blocked {
+                                        "Bỏ chặn người dùng để nhắn tin hoặc gọi lại."
+                                    } else if self.settings.language == "English" {
                                         "Only group owners and deputies can send messages to this group"
                                     } else {
                                         "Chỉ trưởng/phó nhóm được gửi tin nhắn vào nhóm"
                                     };
                                     ui.label(RichText::new(notice).color(pal.text_secondary).size(14.0));
+                                    if contact_blocked {
+                                        let enabled = self.relationship_pending.is_none() && !self.blocked_contacts_loading;
+                                        if ui.add_enabled(enabled, egui::Button::new("Bỏ chặn")).clicked() {
+                                            if let Some(contact) = self.blocked_contacts.get(&thread_id).cloned() {
+                                                self.change_contact_relationship(contact, crate::chat::RelationshipAction::Unblock);
+                                            }
+                                        }
+                                    }
                                 });
                             });
                     } else {
@@ -9635,6 +9677,7 @@ impl ZaloGuiApp {
         self.render_edit_history_modal(ctx, pal);
         self.render_folder_modal(ctx, pal);
         self.render_settings_modal(ctx, pal);
+        self.render_relationship_confirm(ctx);
         self.render_hidden_pin_modal(ctx, pal);
 
         if let Some((del_idx, del_tid, del_name, del_is_group, del_last_id)) =
