@@ -3375,7 +3375,7 @@ fn render_oa_action_button(
     } else {
         widget = widget.min_size(Vec2::new(72.0, 28.0));
     }
-    let resp = ui.add(widget);
+    let resp = ui.add_enabled(target_url.is_some(), widget);
     if let Some(u) = target_url {
         let resp = resp
             .on_hover_cursor(CursorIcon::PointingHand)
@@ -3391,7 +3391,7 @@ fn render_oa_action_button(
             .filter(|a| !a.trim().is_empty())
             .map(|a| format!("Thao tác Zalo OA ({a}) — không có liên kết web trực tiếp"))
             .unwrap_or_else(|| "Thao tác Zalo OA — không có liên kết web trực tiếp".to_string());
-        resp.on_hover_text(tip);
+        resp.on_disabled_hover_text(tip);
     }
 }
 
@@ -4455,25 +4455,40 @@ pub(super) fn photo_open_target(msg: &ChatMessage, thumb_url: &str) -> String {
     msg.link_url
         .as_deref()
         .filter(|u| !u.is_empty() && crate::chat::is_safe_external_image_url(u))
+        .or_else(|| {
+            msg.photo_original_url
+                .as_deref()
+                .filter(|url| crate::chat::is_safe_external_image_url(url))
+        })
+        .or_else(|| {
+            msg.link_thumb
+                .as_deref()
+                .filter(|url| crate::chat::is_safe_external_image_url(url))
+        })
         .or(Some(thumb_url).filter(|u| crate::chat::is_safe_external_image_url(u)))
         .unwrap_or(thumb_url)
         .to_string()
 }
 
 pub(super) fn photo_primary_url(msg: &ChatMessage) -> Option<&str> {
-    if let Some(th) = msg
-        .link_thumb
-        .as_deref()
-        .filter(|u| !u.is_empty() && crate::chat::is_zalo_photo_cdn_url(u))
-    {
-        return Some(th);
+    let declared_photo = msg.kind == crate::message_model::MessageKind::Photo
+        || msg.link_src.as_deref() == Some("Hình ảnh Zalo");
+    if let Some(preview) = msg.local_photo_preview.as_deref().filter(|url| {
+        msg.is_outgoing && declared_photo && url.starts_with("sent-photo://")
+    }) {
+        return Some(preview);
     }
-    if let Some(lu) = msg
-        .link_url
-        .as_deref()
-        .filter(|u| !u.is_empty() && crate::chat::is_zalo_photo_cdn_url(u))
+    if let Some(url) = [msg.link_thumb.as_deref(), msg.link_url.as_deref()]
+        .into_iter()
+        .flatten()
+        .find(|u| {
+            crate::chat::is_zalo_photo_cdn_url(u)
+                || (declared_photo && crate::chat::is_safe_external_image_url(u))
+                || (declared_photo && msg.is_outgoing
+                    && (u.starts_with("local://") || u.starts_with("sent-photo://")))
+        })
     {
-        return Some(lu);
+        return Some(url);
     }
     let t = strip_recall_prefix(&msg.text);
     if crate::chat::is_zalo_photo_cdn_url(t) {
@@ -4501,19 +4516,44 @@ pub(super) fn photo_effective_url<'a>(
         .filter(|url| crate::chat::is_safe_external_image_url(url));
     let primary = photo_primary_url(msg).or(original)?;
     let mut current = primary;
-    for candidate in [msg.link_url.as_deref(), original].into_iter().flatten() {
+    for candidate in [msg.link_thumb.as_deref(), msg.link_url.as_deref(), original]
+        .into_iter()
+        .flatten()
+    {
         let key = crate::gui::thumb_cache_key(current);
         if !crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key) {
             break;
         }
-        if candidate != primary
+        if candidate != current
             && (crate::chat::is_zalo_photo_cdn_url(candidate)
-                || crate::chat::is_safe_external_image_url(candidate))
+                || crate::chat::is_safe_external_image_url(candidate)
+                || (msg.is_outgoing && candidate.starts_with("local://")))
         {
             current = candidate;
         }
     }
     Some(current)
+}
+
+#[cfg(test)]
+#[test]
+fn sent_photo_preview_can_fall_back_to_the_server_thumbnail() {
+    let msg = ChatMessage {
+        is_outgoing: true,
+        kind: crate::message_model::MessageKind::Photo,
+        local_photo_preview: Some("sent-photo://123".into()),
+        link_thumb: Some("https://example.com/thumb".into()),
+        link_url: Some("https://example.com/full".into()),
+        ..Default::default()
+    };
+    let mut failures = HashMap::new();
+    let cached = photo_effective_url(&msg, &failures).unwrap();
+    assert_eq!(cached, "sent-photo://123");
+    assert_eq!(photo_open_target(&msg, cached), "https://example.com/full");
+    failures.insert(
+        crate::gui::thumb_cache_key(cached), (crate::gui::MAX_STICKER_FETCH_ATTEMPTS, std::time::Instant::now()),
+    );
+    assert_eq!(photo_effective_url(&msg, &failures), Some("https://example.com/thumb"));
 }
 
 /// For each message in display order: the album run length when it starts a run of two or
@@ -4724,12 +4764,7 @@ fn render_photo_album_grid(
                         thumb_url.to_string(),
                     );
                 }
-                let open_target = m
-                    .link_url
-                    .as_deref()
-                    .filter(|u| !u.is_empty() && crate::chat::is_zalo_photo_cdn_url(u))
-                    .unwrap_or(thumb_url)
-                    .to_string();
+                let open_target = photo_open_target(m, thumb_url);
                 let size = Vec2::splat(tile);
                 let is_exhausted = !sticker_textures.contains_key(&key)
                     && crate::gui::is_sticker_fetch_exhausted(failed_stickers, &key);
@@ -4844,12 +4879,18 @@ fn render_photo_album_grid(
 }
 
 pub(super) fn is_zalo_photo_message(msg: &ChatMessage) -> bool {
-    if is_sticker_message(msg).is_some() || is_zalo_file_or_video_message(msg) {
+    if is_sticker_message(msg).is_some() {
         return false;
     }
     // msgType photo là authoritative (#118): server đã bảo đây là ảnh thì render
     // ảnh, kể cả khi link_url lạ/không thuộc allowlist CDN (host mới, renewmedia).
     let trimmed = strip_recall_prefix(&msg.text);
+    if msg.kind == crate::message_model::MessageKind::Photo {
+        return true;
+    }
+    if is_zalo_file_or_video_message(msg) {
+        return false;
+    }
     if msg.link_src.as_deref() == Some("Hình ảnh Zalo")
         || trimmed == "[Hình ảnh]"
         || trimmed.starts_with("[Hình ảnh] ")

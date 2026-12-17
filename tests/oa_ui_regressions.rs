@@ -120,6 +120,32 @@ fn extract_oa_rich_card_decodes_compressed_zinstant_data() {
 }
 
 #[test]
+fn nested_oa_buttons_keep_reply_labels_and_openable_urls() {
+    let actions = json!([
+        {"title": "Bảo Hành Tài Khoản", "type": "oa.query.show", "payload": "warranty"},
+        {"title": "Hỗ trợ", "type": "oa.open.url", "payload": {"url": "https://example.com/help"}},
+        {"name": "Cửa hàng", "type": "url", "payload": "https://example.com/shop"}
+    ]);
+    let raw = json!({
+        "message": {
+            "attachment": {
+                "payload": { "buttons": actions.to_string() }
+            }
+        }
+    });
+    let card = extract_oa_rich_card("chat.list.action", Some(&raw)).unwrap();
+    assert_eq!(card.buttons.len(), 3);
+    assert_eq!(card.buttons[0].label, "Bảo Hành Tài Khoản");
+    assert_eq!(card.buttons[0].action.as_deref(), Some("oa.query.show"));
+    assert_eq!(card.buttons[0].url, None);
+    assert_eq!(card.buttons[1].url.as_deref(), Some("https://example.com/help"));
+    assert_eq!(card.buttons[2].url.as_deref(), Some("https://example.com/shop"));
+    let text_only = json!({"description": "Bấm nút bên dưới"});
+    let card = extract_oa_rich_card("chat.list.action", Some(&text_only)).unwrap();
+    assert!(card.buttons.is_empty());
+}
+
+#[test]
 fn hidden_chat_pin_create_verify_and_requirement_gate() {
     use zalo_rust::app_lock::{
         create_hidden_pin_digest, hidden_chat_requires_pin, verify_hidden_pin_digest,

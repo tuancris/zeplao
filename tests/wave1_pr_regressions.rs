@@ -22,6 +22,147 @@ fn photo_msg(id: &str, media_size: Option<[u32; 2]>) -> ChatMessage {
 }
 
 #[test]
+fn incoming_image_socket_frame_supplies_a_preview_from_thumb_url_alone() {
+    use zalo_rust::chat::{merge_previews, Thread};
+    use zalo_rust::message_model::MessageKind;
+
+    let mut threads = vec![Thread {
+        id: "1001".into(),
+        ..Default::default()
+    }];
+    merge_previews(&mut threads, &json!({
+        "msgs": [{
+            "msgId": "100100",
+            "cliMsgId": "200100",
+            "uidFrom": "1001",
+            "idTo": "0",
+            "messageType": "image",
+            "ts": "1795000000000",
+            "content": { "thumbUrl": "https://example.com/preview" }
+        }]
+    }));
+    let message = &threads[0].messages[0];
+    assert_eq!(message.kind, MessageKind::Photo);
+    assert_eq!(message.link_thumb.as_deref(), Some("https://example.com/preview"));
+    assert!(!message.is_outgoing);
+}
+
+#[test]
+fn outgoing_photo_keeps_the_local_preview_when_socket_echo_arrives_first() {
+    use zalo_rust::chat::{merge_thread_into, Thread};
+    use zalo_rust::message_model::MessageKind;
+
+    let echo = ChatMessage {
+        id: "101".into(),
+        client_message_id: "202".into(),
+        kind: MessageKind::Photo,
+        is_outgoing: true,
+        link_url: Some("https://example.com/full".into()),
+        link_thumb: Some("https://example.com/thumb".into()),
+        ..Default::default()
+    };
+    let mut thread = Thread { messages: vec![echo], ..Default::default() };
+    let accepted = ChatMessage {
+        id: "out_202".into(),
+        client_message_id: "202".into(),
+        is_outgoing: true,
+        kind: MessageKind::Photo,
+        local_photo_preview: Some("sent-photo://202".into()),
+        ..Default::default()
+    };
+    merge_thread_into(&mut thread, Thread { messages: vec![accepted], ..Default::default() }, false);
+    assert_eq!(thread.messages.len(), 1);
+    let message = &thread.messages[0];
+    assert_eq!(message.id, "101");
+    assert_eq!(message.local_photo_preview.as_deref(), Some("sent-photo://202"));
+    assert_eq!(message.link_thumb.as_deref(), Some("https://example.com/thumb"));
+    assert_eq!(StoredMessage::from(message).msg_type, "chat.photo");
+}
+
+#[tokio::test]
+async fn photo_upload_and_send_keep_the_server_urls_and_cache_the_selected_file() {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::time::Duration;
+    use zalo_rust::chat::{send_attachment_in_layout, MediaGroupLayout};
+    use zalo_rust::session::{LoginInfo, Session};
+
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", server.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for (endpoint, response) in [
+            ("upload", json!({"error_code": 0, "data": {
+                "photoId": "42", "rawUrl": "https://example.com/full",
+                "thumbUrl": "https://example.com/thumb"
+            }})),
+            ("send", json!({"error_code": 0, "data": {"msgId": "202"}})),
+        ] {
+            let (stream, _) = server.accept().unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request = String::new();
+            reader.read_line(&mut request).unwrap();
+            assert!(request.starts_with(&format!("POST /api/group/photo_original/{endpoint}?")));
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header.is_empty() || header == "\r\n" {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            assert!(!body.is_empty());
+            let response = response.to_string();
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                response.len(), response
+            ).unwrap();
+        }
+    });
+
+    let root = std::env::temp_dir().join(format!("zeplao-photo-upload-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    zalo_rust::storage_manager::set_storage_root(&root.to_string_lossy());
+    let path = root.join("test.png");
+    image::RgbImage::new(4, 3).save(&path).unwrap();
+    let mut session = Session::new(false, false, false).unwrap();
+    session.login = Some(LoginInfo {
+        uin: "303".into(),
+        display_name: String::new(),
+        avatar: String::new(),
+        zpw_enk: String::new(),
+        zpw_sek: "1111222233334444".into(),
+        send2me_id: String::new(),
+        phone: String::new(),
+    });
+    session.secret_key = Some(b"1111222233334444".to_vec());
+    session.domains.file = host;
+    let layout = MediaGroupLayout { id: "album".into(), index: 0, total: 2 };
+    let (_, msg) = send_attachment_in_layout(&session, "group_404", true, &path, "", false, Some(&layout))
+        .await.unwrap();
+    server.join().unwrap();
+    assert_eq!(msg.id, "202");
+    assert_eq!(msg.link_url.as_deref(), Some("https://example.com/full"));
+    assert_eq!(msg.link_thumb.as_deref(), Some("https://example.com/thumb"));
+    assert_eq!(msg.media_group, Some(layout));
+    let source = msg.local_photo_preview.unwrap();
+    let cache = root.join("cache/303").join(format!("thumb_{}.png", zalo_rust::crypto::md5_hex(&source)));
+    assert_eq!(std::fs::read(&cache).unwrap(), std::fs::read(&path).unwrap());
+    zalo_rust::storage_manager::set_storage_root("");
+    std::fs::remove_file(cache).unwrap();
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(root.join("cache/303")).unwrap();
+    std::fs::remove_dir(root.join("cache")).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn pr192_content_dimensions_parse_photo_and_video_sizes() {
     assert_eq!(
         photo_size_from_content(&json!({ "params": { "width": 1080, "height": 1920 } })),

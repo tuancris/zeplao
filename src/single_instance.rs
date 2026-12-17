@@ -24,6 +24,30 @@ pub fn take_show_request() -> bool {
 /// releases it when the holder exits or crashes, so a file left behind never blocks the next
 /// launch.
 pub const LOCK_FILE: &str = "ctdozlite.lock";
+
+#[cfg(all(test, windows))]
+#[test]
+fn separate_windows_profiles_can_hold_their_instance_locks_concurrently() {
+    let root = std::env::temp_dir().join(format!("zeplao-profile-lock-{}", std::process::id()));
+    let acc1 = root.join("acc1");
+    let acc2 = root.join("acc2");
+    for profile in [&acc1, &acc2] {
+        std::fs::create_dir_all(profile).unwrap();
+    }
+    {
+        let first = acquire(&acc1).unwrap();
+        let second = acquire(&acc2).unwrap();
+        assert!(matches!(first, Acquired::Primary(_)));
+        assert!(matches!(second, Acquired::Primary(_)));
+        assert!(matches!(acquire(&acc1).unwrap(), Acquired::AlreadyRunning));
+        assert!(matches!(acquire(&acc2).unwrap(), Acquired::AlreadyRunning));
+    }
+    for profile in [&acc1, &acc2] {
+        std::fs::remove_file(profile.join(LOCK_FILE)).unwrap();
+        std::fs::remove_dir(profile).unwrap();
+    }
+    std::fs::remove_dir(root).unwrap();
+}
 /// Unix socket the running GUI listens on for "show your window" requests.
 pub const SOCKET_FILE: &str = "ctdozlite.sock";
 /// Request a second launch sends to the running GUI. Unix only: Windows uses the show event.

@@ -191,6 +191,9 @@ pub struct ChatMessage {
     pub link_desc: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub link_thumb: Option<String>,
+    /// Cache source for a photo sent from this installation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_photo_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub photo_original_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -838,6 +841,7 @@ pub fn apply_vanish_expiry(msg: &mut ChatMessage) -> bool {
     msg.link_title = None;
     msg.link_desc = None;
     msg.link_thumb = None;
+    msg.local_photo_preview = None;
     msg.photo_original_url = None;
     msg.link_src = None;
     msg.sticker_id = None;
@@ -1561,6 +1565,7 @@ pub(crate) fn apply_recall_merge(existing: &mut ChatMessage, incoming_text: &str
         existing.kind = crate::message_model::MessageKind::Text;
         existing.link_url = None;
         existing.link_thumb = None;
+        existing.local_photo_preview = None;
         existing.photo_original_url = None;
         existing.link_title = None;
         existing.link_desc = None;
@@ -1733,7 +1738,7 @@ pub fn merge_thread_into(
                 existing_msg.link_url = msg.link_url;
                 existing_msg.link_title = msg.link_title;
                 existing_msg.link_desc = msg.link_desc;
-                existing_msg.link_thumb = msg.link_thumb;
+                existing_msg.link_thumb = msg.link_thumb.clone();
                 existing_msg.link_src = msg.link_src;
                 if !msg.text.is_empty()
                     && !existing_msg.text.starts_with("[Đã thu hồi]")
@@ -1741,6 +1746,23 @@ pub fn merge_thread_into(
                 {
                     existing_msg.text = msg.text;
                 }
+            }
+            if existing_msg.is_outgoing
+                && msg.is_outgoing
+                && existing_msg.text.trim() != "[Tin nhắn đã thu hồi]"
+            {
+                if let Some(preview) = msg.local_photo_preview {
+                    existing_msg.local_photo_preview = Some(preview);
+                }
+            }
+            if existing_msg.photo_original_url.is_none() {
+                existing_msg.photo_original_url = msg.photo_original_url;
+            }
+            if existing_msg.media_group.is_none() {
+                existing_msg.media_group = msg.media_group;
+            }
+            if existing_msg.media_size.is_none() {
+                existing_msg.media_size = msg.media_size;
             }
             if existing_msg.kind == crate::message_model::MessageKind::Text
                 && msg.kind != crate::message_model::MessageKind::Text
@@ -3247,14 +3269,15 @@ pub async fn send_attachment_in_layout(
         }
 
         let data_node = last_up_dec.get("data").unwrap_or(&last_up_dec);
+        let data_node = data_node.get("photo").unwrap_or(data_node);
         let photo_id = pick_str(data_node, &["photoId", "clientFileId"]);
-        let normal_url =
-            pick_str(data_node, &["normalUrl", "hdUrl", "oriUrl", "url"]).unwrap_or_default();
-        let hd_url = pick_str(data_node, &["hdUrl", "normalUrl", "oriUrl"])
+        let normal_url = pick_photo_url(data_node, &["normalUrl", "rawUrl", "hdUrl", "oriUrl", "url"])
+            .unwrap_or_default();
+        let hd_url = pick_photo_url(data_node, &["hdUrl", "normalUrl", "oriUrl"])
             .unwrap_or_else(|| normal_url.clone());
-        let ori_url = pick_str(data_node, &["oriUrl", "hdUrl", "normalUrl"])
+        let ori_url = pick_photo_url(data_node, &["oriUrl", "hdUrl", "normalUrl"])
             .unwrap_or_else(|| normal_url.clone());
-        let thumb_url = pick_str(data_node, &["thumbUrl", "normalUrl", "hdUrl"])
+        let thumb_url = pick_photo_url(data_node, &["thumbUrl", "thumb", "normalUrl", "hdUrl"])
             .unwrap_or_else(|| normal_url.clone());
 
         // Only `photo_original/send` carries album fields; the single-shot fallback does not.
@@ -3354,32 +3377,30 @@ pub async fn send_attachment_in_layout(
             }
         }
 
-        let final_thumb = if !thumb_url.is_empty() {
-            thumb_url
-        } else {
-            format!("local://{}", file_path.display())
-        };
+        let send_data = send_resp.get("data").unwrap_or(&send_resp);
+        let sent_media = send_data.get("photo").unwrap_or(send_data);
+        let response_url = pick_photo_url(sent_media, &["normalUrl", "rawUrl", "hdUrl", "oriUrl", "url"]);
+        let server_thumb = pick_photo_url(sent_media, &["thumbUrl", "thumb"])
+            .or_else(|| (!thumb_url.is_empty()).then_some(thumb_url));
         let final_url = if is_original_hd && !ori_url.is_empty() {
-            ori_url
+            Some(ori_url)
         } else if !hd_url.is_empty() {
-            hd_url
-        } else if !normal_url.is_empty() {
-            normal_url
+            Some(hd_url)
         } else {
-            file_path.display().to_string()
+            response_url
         };
         // Pre-populate `<media cache>/thumb_<md5>.png` with the local image bytes so the GUI
         // renders the sent photo immediately without an extra network round-trip.
-        let cache_key = format!("thumb_{}", crate::crypto::md5_hex(&final_thumb));
-        // Best effort: a failed cache write only costs one thumbnail re-download.
-        let _ = std::fs::write(
-            crate::account_manager::ensure_media_cache_dir().join(format!("{cache_key}.png")),
-            &file_bytes,
+        let cache_source = format!("sent-photo://{client_id}");
+        let cache_dir = crate::account_manager::media_cache_dir_for(
+            s.login.as_ref().map(|login| login.uin.as_str()).unwrap_or_default(),
         );
-
-        let msg_id = send_resp
-            .get("data")
-            .and_then(|d| pick_str(d, &["msgId"]))
+        let cache_path = cache_dir.join(format!("{}.png", crate::gui::thumb_cache_key(&cache_source)));
+        let cache_written = std::fs::create_dir_all(&cache_dir)
+            .and_then(|()| std::fs::write(cache_path, &file_bytes))
+            .is_ok();
+        let msg_id = pick_str(send_data, &["msgId"])
+            .or_else(|| pick_str(sent_media, &["msgId"]))
             .unwrap_or_else(|| format!("out_{client_id}"));
         let now_str = crate::ui::clock();
         let display_text = if !caption.trim().is_empty() {
@@ -3402,6 +3423,7 @@ pub async fn send_attachment_in_layout(
             )
         };
         let cm = ChatMessage {
+            kind: crate::message_model::MessageKind::Photo,
             id: msg_id,
             client_message_id: client_id.to_string(),
             sender: "Tôi".into(),
@@ -3410,14 +3432,15 @@ pub async fn send_attachment_in_layout(
             is_outgoing: true,
             ts: client_id as i64,
             delivery: crate::message_model::DeliveryState::ServerAccepted,
-            link_url: Some(final_url),
+            link_url: final_url,
             link_title: Some(clean_title),
             link_desc: if caption.trim().is_empty() {
                 None
             } else {
                 Some(caption.trim().to_string())
             },
-            link_thumb: Some(final_thumb),
+            link_thumb: server_thumb.or_else(|| (!cache_written).then(|| format!("local://{}", file_path.display()))),
+            local_photo_preview: cache_written.then_some(cache_source),
             link_src: Some("Hình ảnh Zalo".into()),
             media_group: layout.filter(|_| joined_album).cloned(),
             media_size: Some([width, height]).filter(|&[w, h]| w > 0 && h > 0),
@@ -8610,10 +8633,12 @@ fn pick_action_url(o: &serde_json::Map<String, Value>, keys: &[&str]) -> Option<
     keys.iter()
         .filter_map(|k| o.get(*k).and_then(Value::as_str))
         .map(str::trim)
-        .find(|s| {
-            s.starts_with("http://") || s.starts_with("https://") || s.starts_with("zalo://")
-        })
+        .find(|s| is_action_url(s))
         .map(str::to_string)
+}
+
+fn is_action_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://") || url.starts_with("zalo://")
 }
 
 fn extract_oa_card_items(arr: &[Value]) -> Vec<OaCardItem> {
@@ -8665,43 +8690,60 @@ fn extract_oa_buttons_from_array(arr: &[Value], out: &mut Vec<OaCardButton>) {
         let Some(obj) = entry.as_object() else {
             continue;
         };
-        let Some(label) = pick_nonempty_str(obj, &["title", "name", "label", "text"]) else {
+        let Some(label) = pick_nonempty_str(obj, &["title", "name", "label", "text", "buttonTitle"])
+        else {
             continue;
         };
         let action = pick_nonempty_str(obj, &["action", "actionId", "type"]);
-        let mut url = pick_action_url(obj, &["href", "url", "link"]);
-        if url.is_none() {
-            if let Some(data_val) = obj.get("data").and_then(parse_embedded_json) {
-                if let Some(data_obj) = data_val.as_object() {
-                    url = pick_action_url(data_obj, &["href", "url", "link"]);
+        let url = pick_action_url(obj, &["href", "url", "link"]).or_else(|| {
+            ["payload", "data", "params"].iter().find_map(|key| {
+                let value = obj.get(*key)?;
+                if action.as_deref() == Some("url") {
+                    if let Some(url) = value.as_str().map(str::trim).filter(|url| is_action_url(url)) {
+                        return Some(url.to_owned());
+                    }
                 }
-            }
-        }
-        if url.is_none() {
-            if let Some(p_val) = obj.get("params").and_then(parse_embedded_json) {
-                if let Some(p_obj) = p_val.as_object() {
-                    url = pick_action_url(p_obj, &["href", "url", "link"]);
-                }
-            }
-        }
-        if !out.iter().any(|b| b.label == label && b.url == url) {
+                parse_embedded_json(value)
+                    .and_then(|nested| pick_action_url(nested.as_object()?, &["href", "url", "link"]))
+            })
+        });
+        if !out.iter().any(|b| b.label == label && b.url == url && b.action == action) {
             out.push(OaCardButton { label, url, action });
         }
     }
 }
 
 fn collect_oa_buttons(v: &Value, out: &mut Vec<OaCardButton>) {
+    collect_oa_buttons_at_depth(v, out, 0);
+}
+
+fn collect_oa_buttons_at_depth(v: &Value, out: &mut Vec<OaCardButton>, depth: usize) {
+    if depth >= 16 {
+        return;
+    }
     let Some(obj) = v.as_object() else {
         return;
     };
-    for key in ["actions", "buttons"] {
-        if let Some(arr) = obj.get(key).and_then(Value::as_array) {
-            extract_oa_buttons_from_array(arr, out);
+    for key in ["actions", "buttons", "quickReplies", "quick_replies"] {
+        match obj.get(key) {
+            Some(Value::Array(entries)) => extract_oa_buttons_from_array(entries, out),
+            Some(value @ Value::String(_)) => {
+                if let Some(Value::Array(entries)) = parse_embedded_json(value) {
+                    extract_oa_buttons_from_array(&entries, out);
+                }
+            }
+            _ => {}
         }
     }
-    for nested_key in ["customMsg", "data"] {
-        if let Some(nested) = obj.get(nested_key).and_then(parse_embedded_json) {
-            collect_oa_buttons(&nested, out);
+    for key in ["customMsg", "data", "params", "payload", "content", "attachment", "message"] {
+        match obj.get(key) {
+            Some(value @ Value::Object(_)) => collect_oa_buttons_at_depth(value, out, depth + 1),
+            Some(value @ Value::String(_)) => {
+                if let Some(nested) = parse_embedded_json(value) {
+                    collect_oa_buttons_at_depth(&nested, out, depth + 1);
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -8918,9 +8960,6 @@ pub fn extract_oa_rich_card(msg_type: &str, raw_content_val: Option<&Value>) -> 
 
     let mut buttons = Vec::new();
     collect_oa_buttons(&parsed, &mut buttons);
-    if let Some(p) = &params_val {
-        collect_oa_buttons(p, &mut buttons);
-    }
     if let Some(z) = &zinstant_val {
         collect_oa_buttons(z, &mut buttons);
     }
@@ -9377,6 +9416,7 @@ pub fn parse_zinstant_html(html: &str, base: &OaRichCard) -> Option<OaRichCard> 
 
 fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
     let msg_type = normalize_msg_type(it);
+    let explicit_photo = matches!(msg_type.as_str(), "chat.photo" | "photo" | "image" | "2" | "11");
 
     let raw_content_val = it
         .get("content")
@@ -9396,6 +9436,22 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
     let (mut link_url, mut link_title, link_desc, mut link_thumb, mut link_src) = raw_content_val
         .map(extract_link_info)
         .unwrap_or((None, None, None, None, None));
+    if explicit_photo {
+        let parsed = raw_content_val.and_then(parse_embedded_json);
+        let photo = parsed.as_ref().unwrap_or(it);
+        let photo = photo.get("photo").or_else(|| photo.get("image")).unwrap_or(photo);
+        link_thumb = pick_photo_url(photo, &["thumbUrl", "thumb", "normalUrl", "rawUrl"])
+            .or_else(|| link_thumb.filter(|url| is_safe_external_image_url(url)));
+        link_url = pick_photo_url(photo, &["hdUrl", "oriUrl", "normalUrl", "rawUrl", "href", "url"])
+            .or_else(|| link_url.filter(|url| is_safe_external_image_url(url)))
+            .or_else(|| {
+                raw_content_val.and_then(Value::as_str).map(str::trim)
+                    .filter(|url| is_safe_external_image_url(url))
+                    .map(str::to_owned)
+            })
+            .or_else(|| link_thumb.clone());
+        link_src = Some("Hình ảnh Zalo".to_owned());
+    }
 
     let mut content = raw_content_val
         .and_then(extract_content_text)
@@ -9430,7 +9486,8 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         }
         content = "[Tin nhắn thoại]".to_owned();
     }
-    let is_video_msg = !is_voice_msg
+    let is_video_msg = !explicit_photo
+        && !is_voice_msg
         && (matches!(
             msg_type.as_str(),
             "chat.video" | "video" | "18" | "chat.video.msg"
@@ -9451,7 +9508,7 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
         link_src = Some("Video Zalo".to_string());
     }
     let is_undo_type = matches!(msg_type.as_str(), "chat.undo" | "undo" | "31");
-    let oa_card = if !is_voice_msg && !is_video_msg && !is_undo_type && sticker_meta.is_none() {
+    let oa_card = if !explicit_photo && !is_voice_msg && !is_video_msg && !is_undo_type && sticker_meta.is_none() {
         extract_oa_rich_card(&msg_type, raw_content_val)
     } else {
         None
@@ -9475,11 +9532,12 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
     let is_photo_msg = !is_video_msg
         && !is_link_card_msg
         && oa_card.is_none()
-        && (matches!(msg_type.as_str(), "chat.photo" | "photo" | "2" | "11")
+        && (explicit_photo
             || link_src.as_deref() == Some("Hình ảnh Zalo")
             || link_url.as_deref().is_some_and(is_zalo_photo_cdn_url)
             || link_thumb.as_deref().is_some_and(is_zalo_photo_cdn_url));
-    let is_file_msg = !is_voice_msg
+    let is_file_msg = !explicit_photo
+        && !is_voice_msg
         && !is_video_msg
         && oa_card.is_none()
         && (matches!(
@@ -9908,6 +9966,14 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
 
         ..Default::default()
     })
+}
+
+fn pick_photo_url(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .filter_map(|key| value.get(*key).and_then(Value::as_str))
+        .map(str::trim)
+        .find(|url| is_safe_external_image_url(url))
+        .map(str::to_owned)
 }
 
 fn extract_reactions(it: &Value) -> Vec<String> {

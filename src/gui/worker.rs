@@ -1357,6 +1357,210 @@ pub(super) fn start_settings_writer(gui_tx: &GuiTx) {
     );
 }
 
+#[cfg(windows)]
+pub(super) fn set_windows_autostart(enabled: bool) -> std::io::Result<()> {
+    update_windows_autostart(enabled, false)
+}
+
+#[cfg(windows)]
+pub(super) fn migrate_windows_autostart() -> std::io::Result<()> {
+    update_windows_autostart(true, true)
+}
+
+#[cfg(windows)]
+fn windows_autostart_entry(
+    exe: &std::path::Path,
+    data_dir: &std::path::Path,
+    default_dir: Option<&std::path::Path>,
+) -> (String, Vec<u16>) {
+    use std::os::windows::ffi::OsStrExt;
+
+    fn quote_path(command: &mut Vec<u16>, path: &std::path::Path) {
+        let path: Vec<u16> = path.as_os_str().encode_wide().collect();
+        command.push(u16::from(b'"'));
+        command.extend_from_slice(&path);
+        // CRT argument decoding treats backslashes before a quote as escapes.
+        command.extend(path.iter().rev().take_while(|&&ch| ch == u16::from(b'\\')));
+        command.push(u16::from(b'"'));
+    }
+
+    let mut command = Vec::new();
+    quote_path(&mut command, exe);
+    let path_key = |path: &std::path::Path| path.to_string_lossy().to_lowercase();
+    let data_key = path_key(data_dir);
+    let name = if default_dir.is_some_and(|path| path_key(path) == data_key) {
+        "ZepLao".to_string()
+    } else {
+        command.extend(" --data-dir ".encode_utf16());
+        quote_path(&mut command, data_dir);
+        format!("ZepLao-{}", crate::crypto::md5_hex(&data_key))
+    };
+    command.push(0);
+    (name, command)
+}
+
+#[cfg(windows)]
+fn is_standard_autostart_directory(
+    data_dir: &std::path::Path,
+    default_dir: &std::path::Path,
+) -> bool {
+    let same_path = |a: &std::path::Path, b: &std::path::Path| {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    };
+    same_path(data_dir, default_dir)
+        || (data_dir.parent().is_some_and(|parent| same_path(parent, &default_dir.join("profiles")))
+            && data_dir.file_name().and_then(|name| name.to_str()).is_some_and(|name| {
+                name.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+            }))
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_autostart_commands_keep_data_directories_separate() {
+    use std::path::Path;
+
+    let exe = Path::new(r"C:\Program Files\ZepLao\ZepLao.exe");
+    let primary = Path::new(r"C:\Users\User\AppData\Local\ZepLao");
+    let profile = primary.join(r"profiles\acc2");
+    let (default_name, default_command) = windows_autostart_entry(exe, primary, Some(primary));
+    let (profile_name, profile_command) = windows_autostart_entry(exe, &profile, Some(primary));
+    assert_eq!(default_name, "ZepLao");
+    assert_ne!(default_name, profile_name);
+    assert!(is_standard_autostart_directory(primary, primary));
+    assert!(is_standard_autostart_directory(&profile, primary));
+    assert!(!is_standard_autostart_directory(Path::new(r"C:\Scratch"), primary));
+    let as_command = |wide: &[u16]| String::from_utf16(&wide[..wide.len() - 1]).unwrap();
+    assert_eq!(as_command(&default_command), format!("\"{}\"", exe.display()));
+    assert_eq!(
+        as_command(&profile_command),
+        format!("\"{}\" --data-dir \"{}\"", exe.display(), profile.display())
+    );
+}
+
+#[cfg(windows)]
+fn update_windows_autostart(enabled: bool, only_if_missing: bool) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE,
+    };
+
+    let exe = std::env::current_exe()?;
+    let data_dir = std::env::current_dir()?;
+    let default_dir = std::env::var_os("LOCALAPPDATA").map(|dir| std::path::PathBuf::from(dir).join("ZepLao"));
+    if only_if_missing
+        && !default_dir.as_deref().is_some_and(|base| is_standard_autostart_directory(&data_dir, base))
+    {
+        return Ok(());
+    }
+    let (name, command) = windows_autostart_entry(&exe, &data_dir, default_dir.as_deref());
+    let key: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    let mut handle = std::ptr::null_mut();
+    let opened = unsafe {
+        RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &mut handle)
+    };
+    if opened == ERROR_FILE_NOT_FOUND && !enabled {
+        return Ok(());
+    }
+    if opened != ERROR_SUCCESS {
+        return Err(std::io::Error::from_raw_os_error(opened as i32));
+    }
+    let result = write_windows_autostart_value(handle, &name, enabled.then_some(&command), only_if_missing);
+    unsafe { RegCloseKey(handle) };
+    result
+}
+
+#[cfg(windows)]
+fn write_windows_autostart_value(
+    handle: windows_sys::Win32::System::Registry::HKEY,
+    name: &[u16],
+    command: Option<&[u16]>,
+    only_if_missing: bool,
+) -> std::io::Result<()> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{RegDeleteValueW, RegQueryValueExW, RegSetValueExW, REG_SZ};
+
+    let status = unsafe {
+        let current = if only_if_missing {
+            let mut bytes = 0;
+            RegQueryValueExW(
+                handle, name.as_ptr(), std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), &mut bytes,
+            )
+        } else {
+            ERROR_FILE_NOT_FOUND
+        };
+        if current != ERROR_FILE_NOT_FOUND {
+            current
+        } else if let Some(command) = command {
+            RegSetValueExW(
+                handle, name.as_ptr(), 0, REG_SZ, command.as_ptr().cast(),
+                (command.len() * size_of::<u16>()) as u32,
+            )
+        } else {
+            RegDeleteValueW(handle, name.as_ptr())
+        }
+    };
+    if status == ERROR_SUCCESS || (command.is_none() && status == ERROR_FILE_NOT_FOUND) {
+        Ok(())
+    } else {
+        Err(std::io::Error::from_raw_os_error(status as i32))
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_autostart_writes_profile_values_independently() {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegQueryValueExW, HKEY_CURRENT_USER,
+        KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_VOLATILE,
+    };
+
+    let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<_>>();
+    let key = wide(&format!("Software\\ZepLao-Test-Autostart-{}", std::process::id()));
+    let mut handle = std::ptr::null_mut();
+    let opened = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER, key.as_ptr(), 0, std::ptr::null(), REG_OPTION_VOLATILE,
+            KEY_QUERY_VALUE | KEY_SET_VALUE, std::ptr::null(), &mut handle, std::ptr::null_mut(),
+        )
+    };
+    assert_eq!(opened, ERROR_SUCCESS);
+
+    let profile_1 = wide("ZepLao");
+    let profile_2 = wide("ZepLao-profile-2");
+    let command_1 = wide("acc1");
+    let command_2 = wide("acc2");
+    let read = |name: &[u16]| {
+        let mut value = [0u16; 20];
+        let mut bytes = size_of_val(&value) as u32;
+        let status = unsafe {
+            RegQueryValueExW(
+                handle, name.as_ptr(), std::ptr::null(), std::ptr::null_mut(),
+                value.as_mut_ptr().cast(), &mut bytes,
+            )
+        };
+        (status, value[..(bytes as usize / size_of::<u16>())].to_vec())
+    };
+    write_windows_autostart_value(handle, &profile_1, Some(&command_1), true).unwrap();
+    write_windows_autostart_value(handle, &profile_1, Some(&command_2), true).unwrap();
+    write_windows_autostart_value(handle, &profile_2, Some(&command_2), false).unwrap();
+    let stored_1 = read(&profile_1);
+    let stored_2 = read(&profile_2);
+    write_windows_autostart_value(handle, &profile_2, None, false).unwrap();
+    let after = read(&profile_2).0;
+    unsafe {
+        RegCloseKey(handle);
+        RegDeleteKeyW(HKEY_CURRENT_USER, key.as_ptr());
+    }
+    assert_eq!(stored_1, (ERROR_SUCCESS, command_1));
+    assert_eq!(stored_2, (ERROR_SUCCESS, command_2));
+    assert_eq!(after, ERROR_FILE_NOT_FOUND);
+}
+
 pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: egui::Context) {
     let (cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<WorkerCmd>();
     let _ = WORKER_TX.set(cmd_tx);
@@ -1398,7 +1602,9 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             crate::account_manager::set_active_uin(&li.uin);
                         }
                     }
-                    let _ = crate::login::get_server_info(&s).await;
+                    tokio::spawn(async move {
+                        let _ = crate::login::get_server_info(&s).await;
+                    });
                 }
                 // Message poll timer (HTTP `lp_chat` fallback). Match Zalo PC native behavior:
                 // when the real-time `zpw_ws` WebSocket is connected & authenticated, let WS
@@ -4430,7 +4636,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                             }
                             tokio::spawn(async move {
-                                let cache_dir = if key.starts_with("hd_") {
+                                let sent_photo = url.starts_with("sent-photo://");
+                                let cache_dir = if key.starts_with("hd_") && !sent_photo {
                                     crate::storage_manager::ensure_media_category_dir(
                                         &crate::account_manager::active_uin(),
                                         crate::storage_manager::MediaCategory::Photos,
@@ -4438,11 +4645,14 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 } else {
                                     crate::account_manager::ensure_media_cache_dir()
                                 };
-                                let cache_path = cache_dir.join(format!("{key}.png"));
+                                let cache_key = if sent_photo { crate::gui::thumb_cache_key(&url) } else { key.clone() };
+                                let cache_path = cache_dir.join(format!("{cache_key}.png"));
 
                                 let (bytes_opt, from_network, permanent_fail, decode_hint) =
                                     if let Ok(disk_bytes) = std::fs::read(&cache_path) {
                                         (Some(disk_bytes), false, false, url.clone())
+                                    } else if url.starts_with("sent-photo://") {
+                                        (None, false, true, url.clone())
                                     } else if !url.starts_with("http://")
                                         && !url.starts_with("https://")
                                     {

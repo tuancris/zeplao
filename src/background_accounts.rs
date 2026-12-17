@@ -157,6 +157,10 @@ fn load_account(uin: &str) -> anyhow::Result<(Session, Vec<Thread>)> {
     let mut session = Session::new(false, false, false)?;
     let path = account_manager::session_snapshot_path(uin);
     session.load_from_file(&path.to_string_lossy())?;
+    anyhow::ensure!(
+        session.login.as_ref().is_some_and(|login| login.uin == uin),
+        "saved account does not match its profile"
+    );
     // A missing or unreadable thread snapshot only costs placeholder names.
     let threads = std::fs::read_to_string(account_manager::threads_snapshot_path(uin))
         .ok()
@@ -179,8 +183,7 @@ async fn listen(account: AccountProfile, sink: ActivitySink) {
             return;
         }
     };
-    let has_cookie = session.zpw_sek.as_deref().is_some_and(|s| !s.is_empty());
-    if session.login.is_none() || !has_cookie {
+    if session.effective_zpw_sek().is_none() {
         tokio::time::sleep(Duration::from_secs(START_RETRY_SECS)).await;
         return;
     }

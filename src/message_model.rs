@@ -116,7 +116,7 @@ impl MessageKind {
     pub fn from_wire_name(name: &str) -> Self {
         match name {
             "chat.text" | "webchat" | "text" => Self::Text,
-            "chat.photo" | "photo" => Self::Photo,
+            "chat.photo" | "photo" | "image" => Self::Photo,
             "chat.video" | "chat.video.msg" | "chat.video.live.msg" | "video" => Self::Video,
             "chat.voice" | "voice" => Self::Voice,
             "chat.sticker" | "sticker" => Self::Sticker,

@@ -621,12 +621,12 @@ async fn run_once(
     let mut req = url.clone().into_client_request()?;
     {
         let h = req.headers_mut();
-        if let Some(sek) = sess.zpw_sek.as_deref().filter(|s| !s.is_empty()) {
+        if let Some(sek) = sess.effective_zpw_sek() {
             h.insert(
                 COOKIE,
                 HeaderValue::from_str(&format!("zpw_sek={sek}; _zlang=vi"))?,
             );
-            h.insert("zpw_sek", HeaderValue::from_str(sek)?);
+            h.insert("zpw_sek", HeaderValue::from_str(&sek)?);
         }
         h.insert(ORIGIN, HeaderValue::from_static("https://chat.zalo.me"));
         h.insert(USER_AGENT, HeaderValue::from_static(UA));

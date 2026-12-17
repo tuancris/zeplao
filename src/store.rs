@@ -1492,7 +1492,16 @@ impl MessageStore {
             } else if !msg.raw_json.is_empty() {
                 let _ = self.conn.execute(
                     "UPDATE messages
-                     SET raw_json = ?1,
+                     SET raw_json = CASE
+                             WHEN ?2 = 'chat.photo' AND is_outgoing = 1
+                               AND json_valid(raw_json) AND json_valid(?1)
+                             THEN CASE WHEN json_type(raw_json, '$.local_photo_preview') = 'text'
+                                 AND json_type(?1) = 'object'
+                               THEN json_insert(?1, '$.local_photo_preview',
+                                   json_extract(raw_json, '$.local_photo_preview'))
+                               ELSE ?1 END
+                             ELSE ?1
+                         END,
                          msg_type = ?2,
                          text = CASE
                              WHEN TRIM(?4) LIKE '[Đã thu hồi]%' THEN
@@ -2153,6 +2162,7 @@ impl MessageStore {
                 let mut link_title = None;
                 let mut link_desc = None;
                 let mut link_thumb = None;
+                let mut local_photo_preview = None;
                 let mut photo_original_url = None;
                 let mut link_src = None;
                 let mut oa_card: Option<crate::chat::OaRichCard> = None;
@@ -2201,6 +2211,7 @@ impl MessageStore {
                             existing.link_title = None;
                             existing.link_desc = None;
                             existing.link_thumb = None;
+                            existing.local_photo_preview = None;
                             existing.photo_original_url = None;
                             existing.link_src = None;
                             existing.oa_card = None;
@@ -2291,6 +2302,10 @@ impl MessageStore {
                             .map(str::to_string);
                         link_thumb = val
                             .get("link_thumb")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        local_photo_preview = val
+                            .get("local_photo_preview")
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
                         photo_original_url = val
@@ -2411,6 +2426,7 @@ impl MessageStore {
                     link_title,
                     link_desc,
                     link_thumb,
+                    local_photo_preview,
                     photo_original_url,
                     link_src,
                     oa_card,
@@ -2591,6 +2607,7 @@ impl From<&ChatMessage> for StoredMessage {
             "chat.voice".to_string()
         } else {
             match m.kind {
+                crate::message_model::MessageKind::Photo => "chat.photo".to_string(),
                 crate::message_model::MessageKind::Action => "chat.list.action".to_string(),
                 crate::message_model::MessageKind::WebContent => "chat.webcontent".to_string(),
                 _ => "chat.text".to_string(),
@@ -2637,6 +2654,9 @@ impl From<&ChatMessage> for StoredMessage {
         }
         if let Some(lthumb) = &m.link_thumb {
             meta.insert("link_thumb".into(), serde_json::json!(lthumb));
+        }
+        if let Some(preview) = &m.local_photo_preview {
+            meta.insert("local_photo_preview".into(), serde_json::json!(preview));
         }
         if let Some(url) = &m.photo_original_url {
             meta.insert("photo_original_url".into(), serde_json::json!(url));

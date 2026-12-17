@@ -1487,7 +1487,7 @@ impl Default for AppSettings {
         Self {
             show_all_contacts: false,
             language: "Tiếng Việt".into(),
-            autostart_on_boot: true,
+            autostart_on_boot: false,
             close_to_tray: cfg!(windows),
             remember_login: true,
             download_dir: default_dl,
@@ -2407,6 +2407,12 @@ impl ZaloGuiApp {
         initial_threads: Vec<Thread>,
     ) -> Self {
         let mut loaded_settings = AppSettings::load();
+        #[cfg(windows)]
+        if loaded_settings.autostart_on_boot {
+            if let Err(error) = worker::migrate_windows_autostart() {
+                crate::logger::log_error("gui::autostart", &error.to_string());
+            }
+        }
         setup_custom_fonts_with_choice(&cc.egui_ctx, &loaded_settings.font_family);
         let safe_scale = loaded_settings.normalized_font_scale();
         cc.egui_ctx.set_zoom_factor(safe_scale);
@@ -5428,6 +5434,7 @@ impl ZaloGuiApp {
                                 m.text = "[Tin nhắn đã thu hồi]".into();
                                 m.link_url = None;
                                 m.link_thumb = None;
+                                m.local_photo_preview = None;
                                 m.photo_original_url = None;
                                 m.link_title = None;
                                 m.link_desc = None;

@@ -2162,12 +2162,25 @@ impl ZaloGuiApp {
                                             settings_card_frame(pal).show(ui, |ui| {
                                                 ui.set_min_width(card_w);
                                                 ui.set_max_width(card_w);
-                                                ui.horizontal(|ui| {
-                                                    ui.label(RichText::new("Khởi động Zalo khi mở máy").color(pal.text_primary).size(13.2));
-                                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                        render_toggle_switch(ui, &mut self.settings.autostart_on_boot, pal);
+                                                #[cfg(windows)]
+                                                {
+                                                    let previous = self.settings.autostart_on_boot;
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(RichText::new("Khởi động ZepLao cùng Windows").color(pal.text_primary).size(13.2));
+                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                            render_toggle_switch(ui, &mut self.settings.autostart_on_boot, pal);
+                                                        });
                                                     });
-                                                });
+                                                    if self.settings.autostart_on_boot != previous {
+                                                        match worker::set_windows_autostart(self.settings.autostart_on_boot) {
+                                                            Ok(()) => self.settings.save(),
+                                                            Err(error) => {
+                                                                self.settings.autostart_on_boot = previous;
+                                                                self.show_toast(format!("Không thể đổi chế độ khởi động: {error}"));
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 #[cfg(windows)]
                                                 {
                                                     ui.add_space(8.0);
