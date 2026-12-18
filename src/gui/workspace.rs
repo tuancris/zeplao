@@ -7541,7 +7541,13 @@ impl ZaloGuiApp {
                                                             )
                                                         })
                                                     });
+                                                    let cards = self.phone_cards.cards(
+                                                        ui, msg, thread.messages.get(idx + 1), &self.user_uin,
+                                                        &self.friend_status_map, self.confirmed_friend_ids.as_ref(),
+                                                        &self.blocked_contacts,
+                                                    );
                                                     if let Some(action) = render_chat_bubble(
+                                                        &cards,
                                                         ui,
                                                         msg,
                                                         prev_same_sender,
@@ -8057,6 +8063,18 @@ impl ZaloGuiApp {
                                             url,
                                             file_name,
                                             download_dir: self.settings.download_dir.clone(),
+                                        });
+                                    }
+                                }
+                                BubbleAction::CardChat(id, name, avatar) => {
+                                    self.open_direct_chat(&id, &name, Some(avatar));
+                                }
+                                BubbleAction::CardFriend(user_id, user_name, accept) => {
+                                    if let Some(tx) = WORKER_TX.get() {
+                                        let _ = tx.send(if accept {
+                                            WorkerCmd::AcceptFriend { user_id, user_name }
+                                        } else {
+                                            WorkerCmd::AddFriend { user_id, user_name }
                                         });
                                     }
                                 }

@@ -3,6 +3,10 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.37] - 2026-12-18
+
+- Hiển thị danh thiếp Zalo thay cho liên kết chứa dữ liệu thô. Nhận diện số di động Việt Nam trong tin nhắn đang xem và cho phép nhắn tin, kết bạn hoặc sao chép số ngay trong cuộc trò chuyện.
+
 ## [1.1.36] - 2026-12-18
 
 - Sao chép ảnh để dán trực tiếp vào ứng dụng khác. Copy tin nhắn ảnh kèm cả chú thích nếu có.

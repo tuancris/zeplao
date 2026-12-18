@@ -5121,6 +5121,7 @@ fn check_bubble_double_click_reply(
 }
 
 pub(super) fn render_chat_bubble(
+    cards: &[super::phone_cards::Card],
     ui: &mut egui::Ui,
     msg: &ChatMessage,
     prev_same_sender: bool,
@@ -5180,7 +5181,7 @@ pub(super) fn render_chat_bubble(
         && !is_file_card
         && !is_oa_card
         && extract_message_link_view(msg).is_some();
-    let has_interactive_card =
+    let has_interactive_card = !cards.is_empty() ||
         is_call_card || is_oa_card || has_link_card || is_photo_card || is_file_card;
 
     let show_timestamp = !msg.time.is_empty()
@@ -5253,7 +5254,9 @@ pub(super) fn render_chat_bubble(
     } else {
         0.0_f32
     };
-    let content_width = (if has_sticker {
+    let content_width = (if !cards.is_empty() {
+        max_text_width.min(288.0)
+    } else if has_sticker {
         116.0_f32
     } else if is_call_card {
         max_text_width.min(256.0)
@@ -5564,7 +5567,9 @@ pub(super) fn render_chat_bubble(
                                 Some(loading_stickers),
                                 Some(failed_stickers),
                             );
-                            if let Some(card) = &call_card_opt {
+                            if cards.first().is_some_and(|c| c.native) {
+                                // The native contact replaces the generic link preview.
+                            } else if let Some(card) = &call_card_opt {
                                 card_action = render_call_card_widget(ui, card, pal, content_width);
                             } else if !render_sticker_widget(
                                 ui,
@@ -5591,6 +5596,9 @@ pub(super) fn render_chat_bubble(
                                     voice_status,
                                     md,
                                 );
+                            }
+                            for card in cards {
+                                card_action = card.draw(ui, content_width, sticker_textures, loading_stickers).or(card_action.take());
                             }
                             render_translation(ui, msg, pal);
                             if let Some(act) = render_reactions(ui, msg, pal, emoji_textures) {
@@ -5798,7 +5806,9 @@ pub(super) fn render_chat_bubble(
                                 Some(loading_stickers),
                                 Some(failed_stickers),
                             );
-                            if let Some(card) = &call_card_opt {
+                            if cards.first().is_some_and(|c| c.native) {
+                                // The native contact replaces the generic link preview.
+                            } else if let Some(card) = &call_card_opt {
                                 card_action = render_call_card_widget(ui, card, pal, content_width);
                             } else if !render_sticker_widget(
                                 ui,
@@ -5825,6 +5835,9 @@ pub(super) fn render_chat_bubble(
                                     voice_status,
                                     md,
                                 );
+                            }
+                            for card in cards {
+                                card_action = card.draw(ui, content_width, sticker_textures, loading_stickers).or(card_action.take());
                             }
                             render_translation(ui, msg, pal);
                             if let Some(act) = render_reactions(ui, msg, pal, emoji_textures) {
@@ -5904,6 +5917,8 @@ pub(super) fn render_chat_bubble(
 
 #[derive(Clone, PartialEq)]
 pub(super) enum BubbleAction {
+    CardChat(String, String, String),
+    CardFriend(String, String, bool),
     CopyPhoto(String, Option<String>),
     Reply,
     OaQuickReply(crate::chat::OaQuickReply),

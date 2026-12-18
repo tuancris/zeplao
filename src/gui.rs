@@ -26,6 +26,7 @@ pub(crate) mod attachments;
 mod color_emoji;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 mod file_manager;
+mod phone_cards;
 pub(crate) mod messages;
 mod modals;
 mod browser_doc;
@@ -843,6 +844,7 @@ pub enum GuiEvent {
         group_id: String,
         members: Vec<crate::chat::SidebarMember>,
     },
+    CardPhone(String, String, Option<crate::chat::PhoneLookupResult>),
     PhoneLookupSuccess(crate::chat::PhoneLookupResult),
     PhoneLookupFailed(String),
     FriendStatusChecked {
@@ -2111,6 +2113,7 @@ pub struct ZaloGuiApp {
     incoming_popup: Option<IncomingPopupState>,
     phone_modal_open: bool,
     phone_modal_input: String,
+    phone_cards: phone_cards::Cache,
     phone_lookup_loading: bool,
     phone_lookup_result: Option<crate::chat::PhoneLookupResult>,
     phone_lookup_error: Option<String>,
@@ -2609,6 +2612,7 @@ impl ZaloGuiApp {
             incoming_popup: None,
             phone_modal_open: false,
             phone_modal_input: String::new(),
+            phone_cards: Default::default(),
             phone_lookup_loading: false,
             phone_lookup_result: None,
             phone_lookup_error: None,
@@ -4078,6 +4082,7 @@ impl ZaloGuiApp {
     }
 
     fn reset_relationship_state(&mut self) {
+        self.phone_cards = Default::default();
         self.friend_status_map.clear();
         self.checking_friend_status.clear();
         self.user_online_map.clear();
@@ -6074,6 +6079,11 @@ impl ZaloGuiApp {
                         }
                     };
                     self.show_toast(message);
+                }
+                GuiEvent::CardPhone(uin, phone, profile) => {
+                    if uin == self.user_uin {
+                        self.phone_cards.finish(phone, profile);
+                    }
                 }
                 GuiEvent::PhoneLookupSuccess(res) => {
                     self.phone_lookup_loading = false;

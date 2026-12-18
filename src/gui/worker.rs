@@ -670,6 +670,7 @@ pub enum WorkerCmd {
         /// Generation do GUI cấp, tăng mỗi lần bấm Dịch trên cùng tin.
         generation: u64,
     },
+    CardPhone { uin: String, phone: String },
     LookupPhone {
         phone: String,
     },
@@ -5554,6 +5555,19 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     }
                                 }
                                 ctx_clone.request_repaint();
+                            });
+                        }
+                        WorkerCmd::CardPhone { uin, phone } => {
+                            let session = session.clone();
+                            let tx = gui_tx.clone();
+                            let ctx = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let s = session.lock().await.clone();
+                                if s.login.as_ref().is_some_and(|l| l.uin == uin) {
+                                    let profile = crate::chat::find_user_by_phone(&s, &phone).await.ok();
+                                    let _ = tx.send(GuiEvent::CardPhone(uin, phone, profile));
+                                    ctx.request_repaint();
+                                }
                             });
                         }
                         WorkerCmd::LookupPhone { phone } => {
