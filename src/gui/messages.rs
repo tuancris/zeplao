@@ -4978,6 +4978,38 @@ pub(super) fn is_zalo_photo_message(msg: &ChatMessage) -> bool {
         || photo_primary_url(msg).is_some()
 }
 
+fn photo_copy_action(msg: &ChatMessage) -> BubbleAction {
+    let url = photo_primary_url(msg)
+        .or(msg.photo_original_url.as_deref())
+        .map(|thumb| photo_open_target(msg, thumb))
+        .unwrap_or_default();
+    BubbleAction::CopyPhoto(url, extract_photo_user_caption(msg).map(str::to_owned))
+}
+
+#[test]
+fn copy_photo_uses_full_image_and_only_real_caption() {
+    let full = "https://example.com/full.jpg";
+    let mut msg = ChatMessage {
+        kind: crate::message_model::MessageKind::Photo,
+        link_thumb: Some("https://example.com/small.jpg".into()),
+        link_url: Some(full.into()),
+        ..Default::default()
+    };
+    for (body, desc, expected) in [
+        ("[Hình ảnh]", None, None),
+        (full, None, None),
+        ("[Hình ảnh] Chào bạn", None, Some("Chào bạn")),
+        ("[Hình ảnh]", Some("Ảnh đẹp"), Some("Ảnh đẹp")),
+    ] {
+        msg.text = body.into();
+        msg.link_desc = desc.map(str::to_owned);
+        assert!(is_zalo_photo_message(&msg));
+        let BubbleAction::CopyPhoto(url, caption) = photo_copy_action(&msg) else { panic!() };
+        assert_eq!(url, full);
+        assert_eq!(caption.as_deref(), expected);
+    }
+}
+
 pub(super) fn extract_photo_user_caption(msg: &ChatMessage) -> Option<&str> {
     let is_valid_caption = |s: &str| -> bool {
         let t = s.trim();
@@ -5872,6 +5904,7 @@ pub(super) fn render_chat_bubble(
 
 #[derive(Clone, PartialEq)]
 pub(super) enum BubbleAction {
+    CopyPhoto(String, Option<String>),
     Reply,
     OaQuickReply(crate::chat::OaQuickReply),
     #[allow(dead_code)]
@@ -6367,7 +6400,11 @@ pub(super) fn bubble_context_menu(
                         && menu_item(ui, lucide::COPY, "Copy tin nhắn", pal.text_primary)
                             .clicked()
                     {
-                        ui.ctx().copy_text(msg.text.clone());
+                        if is_zalo_photo_message(msg) {
+                            action = Some(photo_copy_action(msg));
+                        } else {
+                            ui.ctx().copy_text(msg.text.clone());
+                        }
                         close_menu = true;
                     }
                     // dịch"; đang pending → disable; còn lại chọn nguồn

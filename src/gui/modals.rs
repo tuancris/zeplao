@@ -11057,8 +11057,7 @@ impl ZaloGuiApp {
                                         .on_hover_cursor(CursorIcon::PointingHand)
                                         .clicked()
                                     {
-                                        ui.ctx().copy_text(viewer.full_url.clone());
-                                        self.show_toast("Đã sao chép đường dẫn ảnh vào bộ nhớ tạm");
+                                        self.copy_photo(viewer.full_url.clone(), None);
                                     }
                                 }
 

@@ -4686,7 +4686,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             }
                             tokio::spawn(async move {
                                 let sent_photo = url.starts_with("sent-photo://");
-                                let cache_dir = if key.starts_with("hd_") && !sent_photo {
+                                let copying = key.starts_with("copy_photo_");
+                                let cache_dir = if (copying || key.starts_with("hd_")) && !sent_photo {
                                     crate::storage_manager::ensure_media_category_dir(
                                         &crate::account_manager::active_uin(),
                                         crate::storage_manager::MediaCategory::Photos,
@@ -4694,7 +4695,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 } else {
                                     crate::account_manager::ensure_media_cache_dir()
                                 };
-                                let cache_key = if sent_photo { crate::gui::thumb_cache_key(&url) } else { key.clone() };
+                                let cache_key = if sent_photo {
+                                    crate::gui::thumb_cache_key(&url)
+                                } else if copying {
+                                    format!("hd_{}", crate::crypto::md5_hex(&url))
+                                } else {
+                                    key.clone()
+                                };
                                 let cache_path = cache_dir.join(format!("{cache_key}.png"));
 
                                 let (bytes_opt, from_network, permanent_fail, decode_hint) =
@@ -4825,6 +4832,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     if from_network {
                                         let to_cache = transcoded_png.as_deref().unwrap_or(&bytes);
                                         let _ = std::fs::write(&cache_path, to_cache);
+                                    }
+                                    if copying {
+                                        let _ = gui_tx_clone.send(GuiEvent::ClipboardPhoto(key, dyn_img.into_rgba8()));
+                                        ctx_clone.request_repaint();
+                                        return;
                                     }
                                     let max_dim = target_decode_max_dim(&key);
                                     if !key.starts_with("ava_")

@@ -3,6 +3,10 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.36] - 2026-12-18
+
+- Sao chép ảnh để dán trực tiếp vào ứng dụng khác. Copy tin nhắn ảnh kèm cả chú thích nếu có.
+
 ## [1.1.35] - 2026-12-17
 
 - Sửa lỗi ảnh PNG hợp lệ bị nhận nhầm là SVG và hiện ô Lỗi ảnh.

@@ -8060,6 +8060,7 @@ impl ZaloGuiApp {
                                         });
                                     }
                                 }
+                                BubbleAction::CopyPhoto(url, caption) => self.copy_photo(url, caption),
                                 BubbleAction::SaveMedia { url, file_name } => {
                                     self.save_media(url, file_name);
                                 }

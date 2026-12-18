@@ -42,6 +42,7 @@ mod tray;
 #[cfg(windows)]
 mod windows_tray;
 pub(crate) mod worker;
+mod photo_clipboard;
 pub(crate) mod workspace;
 
 pub use messages::{
@@ -784,6 +785,7 @@ pub enum GuiEvent {
     },
     /// Files resolved by a picker, paste or drop, ready to join the composer queue.
     AttachmentsPrepared(attachments::PreparedBatch),
+    ClipboardPhoto(String, image::RgbaImage),
     StickerImageReady {
         key: String,
         image: egui::ColorImage,
@@ -2082,6 +2084,7 @@ pub struct ZaloGuiApp {
     pub(crate) send_hd_original: bool,
     pub(crate) typing_map: HashMap<String, (String, std::time::Instant)>,
     active_call: Option<ActiveCallOverlay>,
+    pending_copy: Option<(String, Option<String>)>,
     image_viewer: Option<ImageViewerModal>,
     pub(crate) video_player: Option<VideoPlayerModal>,
 
@@ -2583,6 +2586,7 @@ impl ZaloGuiApp {
             send_hd_original: true,
             typing_map: HashMap::new(),
             active_call: None,
+            pending_copy: None,
             image_viewer: None,
             video_player: None,
             status_msg: if is_logged_in {
@@ -3401,6 +3405,22 @@ impl ZaloGuiApp {
     }
 
     /// Queues a worker download for a sticker/avatar/thumbnail once retry backoff allows it.
+    fn copy_photo(&mut self, url: String, caption: Option<String>) {
+        self.pending_copy = None;
+        if crate::chat::is_safe_external_image_url(&url) || url.starts_with("sent-photo://") {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let key = format!("copy_photo_{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+            if WORKER_TX.get().is_some_and(|tx| tx.send(WorkerCmd::FetchStickerImage {
+                key: key.clone(), url,
+            }).is_ok()) {
+                self.pending_copy = Some((key, caption));
+                self.show_toast("Đang sao chép ảnh…");
+                return;
+            }
+        }
+        self.show_toast("Không thể tải ảnh để sao chép.");
+    }
+
     pub(super) fn request_sticker_image(&mut self, key: String, url: String) {
         queue_sticker_fetch(
             &self.sticker_textures,
@@ -5643,6 +5663,22 @@ impl ZaloGuiApp {
                         }
                     }
                     ctx.request_repaint();
+                }
+                GuiEvent::ClipboardPhoto(key, pixels) => {
+                    if self.pending_copy.as_ref().is_some_and(|p| p.0 == key) {
+                        let (_, caption) = self.pending_copy.take().unwrap();
+                        self.show_toast(match photo_clipboard::write(pixels, caption.as_deref()) {
+                            Ok(()) if caption.is_some() => "Đã sao chép ảnh và chú thích.",
+                            Ok(()) => "Đã sao chép ảnh.",
+                            Err(()) => "Không thể sao chép đầy đủ. Vui lòng thử lại.",
+                        });
+                    }
+                }
+                GuiEvent::StickerImageFailed { key, .. } if key.starts_with("copy_photo_") => {
+                    if self.pending_copy.as_ref().is_some_and(|p| p.0 == key) {
+                        self.pending_copy = None;
+                        self.show_toast("Không thể tải ảnh để sao chép.");
+                    }
                 }
                 GuiEvent::StickerImageReady { key, image } => {
                     self.failed_stickers.remove(&key);
