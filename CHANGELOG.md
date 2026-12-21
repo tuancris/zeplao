@@ -3,6 +3,10 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.38] - 2026-12-21
+
+- Sửa lỗi Zalo trên điện thoại hiển thị lượt nhắc trong nhóm dưới dạng chữ thường. Khi chọn thành viên từ danh sách hoặc trả lời tin nhắn, ZepLao gửi kèm mã thành viên và vị trí được nhắc, kể cả khi phía trước có emoji.
+
 ## [1.1.37] - 2026-12-18
 
 - Hiển thị danh thiếp Zalo thay cho liên kết chứa dữ liệu thô. Nhận diện số di động Việt Nam trong tin nhắn đang xem và cho phép nhắn tin, kết bạn hoặc sao chép số ngay trong cuộc trò chuyện.
