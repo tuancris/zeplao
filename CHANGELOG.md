@@ -3,6 +3,12 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.39] - 2026-12-21
+
+### Added
+
+- Bảng Emoji trước các nhãn dán. Chọn biểu tượng để chèn tại con trỏ hoặc thay đoạn đang chọn trong tin nhắn.
+
 ## [1.1.38] - 2026-12-21
 
 - Sửa lỗi Zalo trên điện thoại hiển thị lượt nhắc trong nhóm dưới dạng chữ thường. Khi chọn thành viên từ danh sách hoặc trả lời tin nhắn, ZepLao gửi kèm mã thành viên và vị trí được nhắc, kể cả khi phía trước có emoji.

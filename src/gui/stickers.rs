@@ -6,6 +6,7 @@ use super::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StickerTab {
+    Emoji,
     Popular,
     Onion,
     Pack(u64),
@@ -907,7 +908,8 @@ impl ZaloGuiApp {
         pal: &ThemePalette,
     ) {
         // Trigger background store catalog load once when drawer opens
-        if !self.sticker_store_attempted
+        if self.sticker_tab != StickerTab::Emoji
+            && !self.sticker_store_attempted
             && self.sticker_store_packs.is_empty()
             && !self.sticker_store_loading
         {
@@ -941,6 +943,7 @@ impl ZaloGuiApp {
                     };
 
                     for (tab, title) in [
+                        (StickerTab::Emoji, format!("{} Emoji", lucide::SMILE)),
                         (StickerTab::Popular, format!("{} Phổ biến", lucide::FLAME)),
                         (StickerTab::Onion, "Củ hành (30)".to_string()),
                         (StickerTab::Search, format!("{} Tìm nhãn", lucide::SEARCH)),
@@ -982,6 +985,14 @@ impl ZaloGuiApp {
                 });
 
                 ui.add_space(3.0);
+
+                if self.sticker_tab == StickerTab::Emoji {
+                    if let Some(symbol) = emoji_picker::grid(ui) {
+                        let id = Id::new(("chat_composer_input", thread_id));
+                        emoji_picker::insert(ui.ctx(), id, &mut self.input_message, symbol);
+                    }
+                    return;
+                }
 
                 // 1b. Pinned / Featured Pack Strip (10+ packs + any pack opened from the Store)
                 egui::ScrollArea::horizontal()
@@ -1038,6 +1049,7 @@ impl ZaloGuiApp {
                 ui.add_space(4.0);
 
                 match self.sticker_tab {
+                    StickerTab::Emoji => unreachable!(),
                     StickerTab::Store => {
                         let filter_w = (ui.available_width() - 140.0).clamp(130.0, 340.0);
                         ui.horizontal_wrapped(|ui| {
@@ -1877,6 +1889,7 @@ impl ZaloGuiApp {
 
     pub(super) fn sticker_tab_salt(&self) -> u64 {
         match self.sticker_tab {
+            StickerTab::Emoji => 0,
             StickerTab::Popular => 1,
             StickerTab::Onion => 2,
             StickerTab::Search => 3,

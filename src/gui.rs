@@ -32,6 +32,7 @@ mod modals;
 mod browser_doc;
 mod poll_card;
 mod reactions_dialog;
+mod emoji_picker;
 mod stickers;
 mod theme;
 #[cfg(any(target_os = "macos", windows))]
@@ -2622,7 +2623,7 @@ impl ZaloGuiApp {
             in_chat_search_focus_pending: false,
             vanish_picker_open: false,
             sticker_picker_open: false,
-            sticker_tab: StickerTab::Popular,
+            sticker_tab: StickerTab::Emoji,
             sticker_textures: HashMap::new(),
             texture_lru: crate::media_resources::ResourceLru::new(
                 if cfg!(target_os = "macos") { 16 } else { 32 } * 1024 * 1024,

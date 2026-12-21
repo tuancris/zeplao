@@ -8935,7 +8935,7 @@ impl ZaloGuiApp {
                                 );
                                 if stk_resp
                                     .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Nhãn dán (Sticker)")
+                                    .on_hover_text("Emoji và nhãn dán")
                                     .clicked()
                                 {
                                     self.sticker_picker_open = !self.sticker_picker_open;
