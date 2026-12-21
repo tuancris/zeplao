@@ -2599,6 +2599,52 @@ pub(crate) async fn send_group_message_with_client_id(
     text: &str,
     now: u64,
 ) -> Result<Value> {
+    send_group_text(s, grid, text, now, &[]).await
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct OutgoingMention {
+    pub at: usize, // UTF-8 byte offset in the trimmed draft
+    pub label: String,
+    pub uid: String,
+}
+
+pub(crate) fn group_text_body(body: &mut Value, text: &str, mentions: &[OutgoingMention]) -> &'static str {
+    if mentions.is_empty() {
+        let (clean, styles) = extract_zalo_rtf_text_properties(text);
+        body["message"] = json!(clean);
+        if let Some(styles) = styles {
+            body["textProperties"] = json!(styles);
+        }
+        return "sendmsg";
+    }
+    // Preserve literal labels (including Markdown punctuation in display names).
+    body["message"] = json!(text);
+    let mut tags = Vec::new();
+    for m in mentions {
+        if !text.get(m.at..).is_some_and(|tail| tail.starts_with(&m.label)) {
+            continue;
+        }
+        tags.push(json!({
+            "uid": m.uid, "type": if m.uid == "-1" {1} else {0},
+            "pos": text[..m.at].encode_utf16().count(),
+            "len": m.label.encode_utf16().count(),
+        }));
+    }
+    if tags.is_empty() {
+        return "sendmsg";
+    }
+    body["mentionInfo"] = json!(Value::Array(tags).to_string());
+    "mention"
+}
+
+pub(crate) async fn send_group_text(
+    s: &Session,
+    grid: &str,
+    text: &str,
+    now: u64,
+    mentions: &[OutgoingMention],
+) -> Result<Value> {
     if s.login.is_none() {
         anyhow::bail!("chưa đăng nhập");
     }
@@ -2606,20 +2652,16 @@ pub(crate) async fn send_group_message_with_client_id(
         .trim_start_matches("group_")
         .trim_start_matches('g')
         .trim_start_matches('G');
-    let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties(text);
     let mut body = obj(&[
         ("grid", json!(clean_grid)),
-        ("message", json!(clean_text)),
         ("clientId", json!(now)),
         ("imei", json!(s.imei)),
         ("visibility", json!(0)),
     ]);
-    if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
-        map.insert("textProperties".into(), json!(tp));
-    }
+    let action = group_text_body(&mut body, text, mentions);
     let params = s.encoded_params(&body)?;
     let url = format!(
-        "{}/api/group/sendmsg?{}",
+        "{}/api/group/{action}?{}",
         s.domains.group,
         s.common_params()
     );
@@ -5321,7 +5363,7 @@ pub async fn send_quote_message(
     quoted: &ChatMessage,
     is_group: bool,
 ) -> Result<Value> {
-    send_quote_message_with_client_id(s, to_id, text, quoted, is_group, next_client_message_id())
+    send_quote_message_with_client_id(s, to_id, text, quoted, is_group, next_client_message_id(), &[])
         .await
 }
 
@@ -6108,6 +6150,7 @@ pub(crate) async fn send_quote_message_with_client_id(
     quoted: &ChatMessage,
     is_group: bool,
     now: u64,
+    mentions: &[OutgoingMention],
 ) -> Result<Value> {
     ensure_contact_can_interact(s, to_id, is_group)?;
     if s.login.is_none() {
@@ -6149,10 +6192,8 @@ pub(crate) async fn send_quote_message_with_client_id(
                 .trim_start_matches("group_")
                 .trim_start_matches('g')
                 .trim_start_matches('G');
-            let (clean_text, text_props_opt) = extract_zalo_rtf_text_properties(text);
             let mut body = obj(&[
                 ("grid", json!(clean_grid)),
-                ("message", json!(clean_text)),
                 ("clientId", json!(now)),
                 ("language", json!("vi")),
                 ("qmsgOwner", json!(qmsg_owner)),
@@ -6166,9 +6207,7 @@ pub(crate) async fn send_quote_message_with_client_id(
                 ("imei", json!(s.imei)),
                 ("zsource", json!(101)),
             ]);
-            if let (Some(tp), Some(map)) = (text_props_opt, body.as_object_mut()) {
-                map.insert("textProperties".into(), json!(tp));
-            }
+            group_text_body(&mut body, text, mentions);
             let params = s.encoded_params(&body)?;
             let url = format!("{}/api/group/quote?{}", s.domains.group, s.common_params());
             let resp = s.post_form(&url, format!("params={params}")).await?;
@@ -6239,7 +6278,7 @@ pub(crate) async fn send_quote_message_with_client_id(
                 &format!("quote failed, sending without reply link: {err}"),
             );
             if is_group {
-                send_group_message_with_client_id(s, to_id, text, now).await
+                send_group_text(s, to_id, text, now, mentions).await
             } else {
                 send_message_with_client_id(s, to_id, text, now).await
             }

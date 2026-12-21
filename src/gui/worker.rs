@@ -551,11 +551,13 @@ pub enum WorkerCmd {
         threads: Vec<(String, String, bool)>,
     },
     SendMessage {
+        mentions: Vec<crate::chat::OutgoingMention>,
         to_id: String,
         text: String,
         is_group: bool,
     },
     SendQuote {
+        mentions: Vec<crate::chat::OutgoingMention>,
         to_id: String,
         text: String,
         quoted: ChatMessage,
@@ -586,6 +588,7 @@ pub enum WorkerCmd {
     /// Sửa tin (WaveA3): recall tin cũ rồi gửi tin mới; worker báo
     /// `GuiEvent::MessageEdited` để GUI gắn cờ + lưu bản cũ.
     EditMessageCommit {
+        mentions: Vec<crate::chat::OutgoingMention>,
         to_id: String,
         is_group: bool,
         old_msg: ChatMessage,
@@ -1994,6 +1997,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                         .unwrap_or(false);
                                                     // Drain outbox qua SendMessage có sẵn.
                                                     let _ = wtx.send(WorkerCmd::SendMessage {
+                                                        mentions: Vec::new(),
                                                         to_id: o.thread_id.clone(),
                                                         text: o.text.clone(),
                                                         is_group,
@@ -3954,6 +3958,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::SendMessage {
+                            mentions,
                             to_id,
                             text,
                             is_group,
@@ -3964,7 +3969,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
                                 let client_id = crate::chat::next_client_message_id();
-                                if let Some(found_url) = crate::chat::extract_first_url(&text) {
+                                if let Some(found_url) = crate::chat::extract_first_url(&text).filter(|_| mentions.is_empty()) {
                                     let meta = crate::chat::parse_link_metadata(&s, &found_url)
                                         .await
                                         .unwrap_or_else(|_| crate::chat::LinkMetadata {
@@ -4042,7 +4047,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
 
                                 let res = if is_group {
-                                    crate::chat::send_group_message_with_client_id(&s, &to_id, &text, client_id).await
+                                    crate::chat::send_group_text(&s, &to_id, &text, client_id, &mentions).await
                                 } else {
                                     crate::chat::send_message_with_client_id(&s, &to_id, &text, client_id).await
                                 };
@@ -4081,6 +4086,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::SendQuote {
+                            mentions,
                             to_id,
                             text,
                             quoted,
@@ -4093,7 +4099,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let s = session_clone.lock().await.clone();
                                 let client_id = crate::chat::next_client_message_id();
                                 match crate::chat::send_quote_message_with_client_id(
-                                    &s, &to_id, &text, &quoted, is_group, client_id)
+                                    &s, &to_id, &text, &quoted, is_group, client_id, &mentions)
                                 .await
                                 {
                                     Ok(resp) => {
@@ -4370,6 +4376,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             });
                         }
                         WorkerCmd::EditMessageCommit {
+                            mentions,
                             to_id,
                             is_group,
                             old_msg,
@@ -4393,8 +4400,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                                 let client_id = crate::chat::next_client_message_id();
                                 let res = if is_group {
-                                    crate::chat::send_group_message_with_client_id(
-                                        &s, &to_id, &new_text, client_id,
+                                    crate::chat::send_group_text(
+                                        &s, &to_id, &new_text, client_id, &mentions,
                                     )
                                     .await
                                 } else {

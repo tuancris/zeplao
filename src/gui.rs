@@ -2156,6 +2156,7 @@ pub struct ZaloGuiApp {
     last_composer_text: String,
     last_composer_edit_at: std::time::Instant,
     composer_sticker_selected: Option<usize>,
+    mention_drafts: HashMap<(String, String), workspace::MentionDraft>,
     composer_mention_selected: usize,
     composer_focus_pending: bool,
     /// Composer attachment queue (paste, drop, pickers, screenshots), capped at
@@ -2659,6 +2660,7 @@ impl ZaloGuiApp {
             last_composer_text: String::new(),
             last_composer_edit_at: std::time::Instant::now(),
             composer_sticker_selected: None,
+            mention_drafts: HashMap::new(),
             composer_mention_selected: 0,
             composer_focus_pending: false,
             pending_attachments: Vec::new(),
@@ -3796,6 +3798,7 @@ impl ZaloGuiApp {
                                     .map(|t| t.is_group)
                                     .unwrap_or(false);
                                 let _ = wtx.send(WorkerCmd::SendMessage {
+                                    mentions: Vec::new(),
                                     to_id: o.thread_id.clone(),
                                     text: o.text.clone(),
                                     is_group,
@@ -6870,6 +6873,7 @@ impl ZaloGuiApp {
                     for o in &outbox {
                         if let Some(wtx) = WORKER_TX.get() {
                             let _ = wtx.send(WorkerCmd::SendMessage {
+                                mentions: Vec::new(),
                                 to_id: o.thread_id.clone(),
                                 text: o.text.clone(),
                                 is_group,

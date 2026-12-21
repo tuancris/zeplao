@@ -282,7 +282,7 @@ fn accept_composer_mention(
     });
 }
 
-fn insert_reply_mention(ctx: &egui::Context, composer_id: Id, draft: &mut String, name: String) {
+fn insert_reply_mention(ctx: &egui::Context, composer_id: Id, draft: &mut String, name: String) -> usize {
     let mention = format!("@{name}");
     let existing = draft.match_indices(&mention).find(|&(start, _)| {
         (start == 0 || draft[..start].ends_with(char::is_whitespace))
@@ -300,6 +300,7 @@ fn insert_reply_mention(ctx: &egui::Context, composer_id: Id, draft: &mut String
         draft.insert(end, ' ');
     }
     accept_composer_mention(ctx, composer_id, at, name, draft[..end + 1].chars().count());
+    at
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -6996,6 +6997,10 @@ impl ZaloGuiApp {
                         .unwrap_or(false);
 
                     let composer_id = Id::new(("chat_composer_input", &thread_id));
+                    let draft_key = (self.user_uin.clone(), thread_id.clone());
+                    if let Some(draft) = self.mention_drafts.get_mut(&draft_key) {
+                        draft.sync(&self.input_message);
+                    }
                     let composer_cursor_char =
                         egui::TextEdit::load_state(ui.ctx(), composer_id)
                             .and_then(|st| st.cursor.char_range())
@@ -7764,7 +7769,10 @@ impl ZaloGuiApp {
                                                 .unwrap_or_default()
                                         };
                                         if !reply_name.is_empty() {
-                                            insert_reply_mention(ctx, composer_id, &mut self.input_message, reply_name);
+                                            let at = insert_reply_mention(ctx, composer_id, &mut self.input_message, reply_name.clone());
+                                            if let Some(uid) = crate::chat::sidebar_sender_id(&m) {
+                                                self.mention_drafts.entry(draft_key.clone()).or_default().record(&self.input_message, at, &reply_name, uid);
+                                            }
                                             mention_candidates.clear();
                                         }
                                     }
@@ -9480,7 +9488,7 @@ impl ZaloGuiApp {
                                             if let Some(cand) =
                                                 mention_candidates.get(self.composer_mention_selected)
                                             {
-                                                chosen_mention = Some(cand.name.clone());
+                                                chosen_mention = Some((cand.name.clone(), cand.id.clone()));
                                             }
                                         }
                                     } else if !contextual_stickers.is_empty() && response.has_focus() {
@@ -9502,8 +9510,11 @@ impl ZaloGuiApp {
                                         self.composer_sticker_selected = None;
                                     }
 
-                                    if let (Some(name), Some((at, _))) = (chosen_mention, &active_mention_info) {
-                                        if insert_composer_mention(ctx, composer_id, &mut self.input_message, composer_cursor_char, *at, name) {
+                                    if let (Some((name, uid)), Some((at, _))) = (chosen_mention, &active_mention_info) {
+                                        if insert_composer_mention(ctx, composer_id, &mut self.input_message, composer_cursor_char, *at, name.clone()) {
+                                            if is_group {
+                                                self.mention_drafts.entry(draft_key.clone()).or_default().record(&self.input_message, *at, &name, uid);
+                                            }
                                             self.composer_mention_selected = 0;
                                             mention_handled = true;
                                             response.request_focus();
@@ -9536,6 +9547,7 @@ impl ZaloGuiApp {
                                         || !self.pending_attachments.is_empty();
 
                                     if let Some(chosen) = send_selected_sticker {
+                                        self.mention_drafts.remove(&draft_key);
                                         self.input_message.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
@@ -9558,6 +9570,7 @@ impl ZaloGuiApp {
                                             .map(|a| a.path)
                                             .collect();
                                         let cap = self.input_message.trim().to_string();
+                                        self.mention_drafts.remove(&draft_key);
                                         self.input_message.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
@@ -9573,6 +9586,7 @@ impl ZaloGuiApp {
                                         }
                                     } else if (send_clicked || enter_pressed) && can_send {
                                         let text = self.input_message.trim().to_string();
+                                        let mentions = self.mention_drafts.remove(&draft_key).unwrap_or_default().finish(&self.input_message);
                                         self.input_message.clear();
                                         self.dismissed_sticker_suggest_for.clear();
                                         self.composer_sticker_selected = None;
@@ -9602,6 +9616,7 @@ impl ZaloGuiApp {
                                                             ..Default::default()
                                                         });
                                                     let _ = tx.send(WorkerCmd::EditMessageCommit {
+                                                        mentions,
                                                         to_id: thread_id.clone(),
                                                         is_group: em.is_group,
                                                         old_msg,
@@ -9610,6 +9625,7 @@ impl ZaloGuiApp {
                                                     self.show_toast("⏳ Đang lưu sửa đổi… (bên kia thấy thu hồi + tin mới)");
                                                 } else if !text.is_empty() {
                                                     let _ = tx.send(WorkerCmd::SendMessage {
+                                                        mentions,
                                                         to_id: thread_id.clone(),
                                                         text,
                                                         is_group,
@@ -9617,6 +9633,7 @@ impl ZaloGuiApp {
                                                 }
                                             } else if let Some(quoted) = quoted {
                                                 let _ = tx.send(WorkerCmd::SendQuote {
+                                                    mentions,
                                                     to_id: thread_id.clone(),
                                                     text,
                                                     quoted,
@@ -9624,6 +9641,7 @@ impl ZaloGuiApp {
                                                 });
                                             } else {
                                                 let _ = tx.send(WorkerCmd::SendMessage {
+                                                    mentions,
                                                     to_id: thread_id.clone(),
                                                     text,
                                                     is_group,
@@ -9676,8 +9694,11 @@ impl ZaloGuiApp {
                             );
                         }
                     }
-                    if let (Some(name), Some((at, _))) = (click_chosen_mention, &active_mention_info) {
-                        if insert_composer_mention(ctx, composer_id, &mut self.input_message, composer_cursor_char, *at, name) {
+                    if let (Some((name, uid)), Some((at, _))) = (click_chosen_mention, &active_mention_info) {
+                        if insert_composer_mention(ctx, composer_id, &mut self.input_message, composer_cursor_char, *at, name.clone()) {
+                            if is_group {
+                                self.mention_drafts.entry(draft_key.clone()).or_default().record(&self.input_message, *at, &name, uid);
+                            }
                             self.composer_mention_selected = 0;
                             self.composer_focus_pending = true;
                             ctx.request_repaint();
@@ -10668,9 +10689,116 @@ fn render_quote_target(ui: &egui::Ui, rect: egui::Rect, scroll_pending: bool, co
         .request_repaint_after(std::time::Duration::from_millis(100));
 }
 
+#[derive(Default, Clone)]
+pub(super) struct MentionDraft {
+    previous: String,
+    tags: Vec<crate::chat::OutgoingMention>,
+}
+
+impl MentionDraft {
+    // Move tags after an edit, discard tags touched by the edit. Never guess a UID by name.
+    fn sync(&mut self, text: &str) {
+        if self.previous == text { return; }
+        let before = self.previous.as_bytes();
+        let after = text.as_bytes();
+        let prefix = before.iter().zip(after).take_while(|(a,b)| a == b).count();
+        let suffix = before.iter().rev().zip(after.iter().rev())
+            .take_while(|(a,b)| a == b).count();
+        self.tags.retain_mut(|tag| {
+            if tag.at + tag.label.len() <= prefix {
+                // The edit follows this tag.
+            } else if tag.at >= before.len() - suffix {
+                tag.at = after.len() - (before.len() - tag.at);
+            } else {
+                return false;
+            }
+            text.get(tag.at..)
+                .and_then(|tail| tail.strip_prefix(&tag.label))
+                .is_some_and(|rest| !rest.starts_with(char::is_alphanumeric))
+        });
+        self.previous = text.to_owned();
+    }
+
+    fn record(&mut self, text: &str, at: usize, name: &str, uid: String) {
+        self.sync(text);
+        let label = format!("@{name}");
+        self.tags.retain(|t| t.at + t.label.len() <= at || t.at >= at + label.len());
+        self.tags.push(crate::chat::OutgoingMention { at, label, uid });
+        self.tags.sort_by_key(|t| t.at);
+    }
+
+    fn finish(mut self, text: &str) -> Vec<crate::chat::OutgoingMention> {
+        self.sync(text);
+        let trim = text.len() - text.trim_start().len();
+        for tag in &mut self.tags {
+            tag.at -= trim;
+        }
+        self.tags
+    }
+}
+
+#[cfg(test)]
+mod mobile_mentions {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn payload(draft: MentionDraft, text: &str) -> Value {
+        let mut body = json!({});
+        let tags = draft.finish(text);
+        let route = crate::chat::group_text_body(&mut body, text.trim(), &tags);
+        assert_eq!(route, "mention");
+        assert_eq!(body["message"], text.trim());
+        serde_json::from_str(body["mentionInfo"].as_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn standalone_mobile_tag_and_plain_typed_name() {
+        let (text, _) = replace_active_mention_in_text("@đ", None, "Đạt Bin").unwrap();
+        let mut draft = MentionDraft::default();
+        draft.record(&text, 0, "Đạt Bin", "123".into());
+        assert_eq!(payload(draft, &text), json!([{"pos":0,"len":8,"type":0,"uid":"123"}]));
+        let mut body = json!({});
+        assert_eq!(crate::chat::group_text_body(&mut body, text.trim(), &[]), "sendmsg");
+        assert!(body.get("mentionInfo").is_none());
+    }
+
+    #[test]
+    fn duplicate_names_shift_with_emoji_and_remove_edited_tag() {
+        let mut draft = MentionDraft::default();
+        draft.record("@An ", 0, "An", "11".into());
+        draft.record("@An @An ", 4, "An", "22".into());
+        let text = "  😀 @An @An ";
+        draft.sync(text);
+        assert_eq!(payload(draft.clone(), text), json!([
+            {"pos":3,"len":3,"type":0,"uid":"11"},
+            {"pos":7,"len":3,"type":0,"uid":"22"}
+        ]));
+        assert_eq!(payload(draft, "  😀 @Anh @An "), json!([
+            {"pos":8,"len":3,"type":0,"uid":"22"}
+        ]));
+    }
+
+    #[test]
+    fn quote_keeps_sender_and_all_keeps_group_type() {
+        let mut draft = MentionDraft::default();
+        let mut text = "@All ".to_owned();
+        draft.record(&text, 0, "All", "-1".into());
+        let ctx = egui::Context::default();
+        let at = insert_reply_mention(&ctx, Id::new("reply"), &mut text, "Đạt Bin".into());
+        draft.record(&text, at, "Đạt Bin", "42".into());
+        let mut body = json!({"qmsgId": 321});
+        crate::chat::group_text_body(&mut body, text.trim(), &draft.finish(&text));
+        assert_eq!(body["qmsgId"], 321);
+        let tags: Value = serde_json::from_str(body["mentionInfo"].as_str().unwrap()).unwrap();
+        assert_eq!(tags, json!([
+            {"pos":0,"len":8,"type":0,"uid":"42"},
+            {"pos":9,"len":4,"type":1,"uid":"-1"}
+        ]));
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct MentionCandidate {
-    #[allow(dead_code)]
     pub id: String,
     pub name: String,
     pub avatar: Option<String>,
@@ -10763,7 +10891,7 @@ impl ZaloGuiApp {
         candidates: &[MentionCandidate],
         selected_idx: usize,
         pal: &ThemePalette,
-    ) -> Option<String> {
+    ) -> Option<(String, String)> {
         if candidates.is_empty() {
             return None;
         }
@@ -10912,7 +11040,7 @@ impl ZaloGuiApp {
 
                                     if row_resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
                                     {
-                                        chosen = Some(cand.name.clone());
+                                        chosen = Some((cand.name.clone(), cand.id.clone()));
                                     }
                                 }
                             });
