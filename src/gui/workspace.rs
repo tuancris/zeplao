@@ -7390,6 +7390,13 @@ impl ZaloGuiApp {
                                                 .map(|&i| &thread.messages[i])
                                                 .collect();
                                             let album_runs = album_run_lengths(&visible_msgs);
+                                            let mut attached = HashSet::new();
+                                            for pair in visible_indices.windows(2) {
+                                                let [a, b] = [pair[0], pair[1]];
+                                                if b == a + 1 && phone_cards::paired(&thread.messages[a], &thread.messages[b]) {
+                                                    attached.insert(b);
+                                                }
+                                            }
                                             // Each poll's card sits under its newest visible event
                                             // (Zalo Web `getLastMessagePoll`); index -> (poll id, question, ts).
                                             let mut poll_card_at: HashMap<usize, (String, String, i64)> =
@@ -7450,12 +7457,17 @@ impl ZaloGuiApp {
                                                 );
                                             });
                                             for (pos, &idx) in visible_indices.iter().enumerate() {
-                                                // Later photos of an album are drawn inside the first one's grid.
-                                                let run_len = album_runs[pos];
+                                                if attached.contains(&idx) {
+                                                    continue;
+                                                }
+                                                let contact = attached.contains(&(idx + 1))
+                                                    .then(|| &thread.messages[idx + 1]);
+                                                // Count an attached contact for navigation but never as an album photo.
+                                                let run_len = album_runs[pos] + usize::from(contact.is_some());
                                                 if run_len == 0 {
                                                     continue;
                                                 }
-                                                let album: Vec<(usize, &crate::chat::ChatMessage)> = if run_len >= 2 {
+                                                let album: Vec<(usize, &crate::chat::ChatMessage)> = if album_runs[pos] >= 2 {
                                                     visible_indices[pos..pos + run_len]
                                                         .iter()
                                                         .map(|&i| (i, &thread.messages[i]))
@@ -7547,7 +7559,7 @@ impl ZaloGuiApp {
                                                         })
                                                     });
                                                     let cards = self.phone_cards.cards(
-                                                        ui, msg, thread.messages.get(idx + 1), &self.user_uin,
+                                                        ui, msg, contact, &self.user_uin,
                                                         &self.friend_status_map, self.confirmed_friend_ids.as_ref(),
                                                         &self.blocked_contacts,
                                                     );

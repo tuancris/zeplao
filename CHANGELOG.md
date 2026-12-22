@@ -3,6 +3,12 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.40] - 2026-12-22
+
+### Fixed
+
+- Show a phone number and its matching Zalo contact in one bubble, without a second avatar and raw JSON. Standalone contacts still appear separately.
+
 ## [1.1.39] - 2026-12-21
 
 ### Added

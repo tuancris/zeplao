@@ -58,16 +58,47 @@ fn numbers(text: &str) -> Vec<String> {
 }
 
 fn embedded(m: &ChatMessage) -> Option<String> {
-    if !matches!(m.kind, MessageKind::Contact)
-        && !matches!(
-            m.link_url.as_deref()?.trim_end_matches('/'),
-            "https://zaloapp.com" | "http://zaloapp.com"
-        )
+    let raw = m.link_desc.as_deref()?.trim();
+    if !raw.starts_with('{') {
+        return None;
+    }
+    let desc: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let url = m
+        .link_url
+        .as_deref()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    let avatar_card = m.kind == MessageKind::Link
+        && url
+            .strip_prefix("https://")
+            .and_then(|s| s.split('/').next())
+            .is_some_and(|host| host.ends_with(".avatar.talk.zdn.vn"))
+        && desc["qrCodeUrl"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("https://qr-talk.zdn.vn/"));
+    if m.kind != MessageKind::Contact
+        && !avatar_card
+        && !matches!(url, "https://zaloapp.com" | "http://zaloapp.com")
     {
         return None;
     }
-    let desc: serde_json::Value = serde_json::from_str(m.link_desc.as_deref()?).ok()?;
     numbers(desc.get("phone")?.as_str()?).into_iter().next()
+}
+
+pub(super) fn paired(text: &ChatMessage, card: &ChatMessage) -> bool {
+    text.kind == MessageKind::Text
+        && text.link_url.is_none()
+        && text.oa_card.is_none()
+        && card.link_desc.is_some()
+        && card.reply_to_id.is_none()
+        && text.sender == card.sender
+        && text.is_outgoing == card.is_outgoing
+        && text.ts > 0
+        && card.ts > 0
+        && super::messages::normalize_ts_ms(text.ts)
+            .abs_diff(super::messages::normalize_ts_ms(card.ts))
+            <= 2000
+        && embedded(card).is_some_and(|phone| numbers(&text.text).contains(&phone))
 }
 
 #[derive(Default)]
@@ -134,19 +165,11 @@ impl Cache {
         let phones = if let Some(p) = native.as_ref() {
             vec![p.clone()]
         } else if m.kind == MessageKind::Text && m.link_url.is_none() && m.oa_card.is_none() {
-            let mut found = numbers(&m.text);
-            if !found.is_empty() {
-                if let Some(p) = next
-                    .filter(|n| n.sender == m.sender && n.is_outgoing == m.is_outgoing)
-                    .and_then(embedded)
-                {
-                    found.retain(|x| x != &p);
-                }
-            }
-            found
+            numbers(&m.text)
         } else {
             return vec![];
         };
+        let attached = next.and_then(|n| embedded(n).map(|p| (n, p)));
         phones
             .into_iter()
             .filter_map(|phone| {
@@ -165,7 +188,12 @@ impl Cache {
                             }
                         });
                     (id.clone(), p.display_name.clone(), p.avatar.clone(), status)
-                } else if native.is_some() {
+                } else if native.is_some() || attached.as_ref().is_some_and(|(_, p)| p == &phone) {
+                    let m = if native.is_some() {
+                        m
+                    } else {
+                        attached.as_ref()?.0
+                    };
                     (
                         String::new(),
                         m.link_title.clone().unwrap_or_else(|| "Liên hệ".into()),
@@ -309,17 +337,31 @@ fn phone_card_pair_and_actions() {
     let text = ChatMessage {
         kind: MessageKind::Text,
         text: "Lh 0391234567".into(),
+        ts: 1797911383439,
+
         ..Default::default()
     };
     let link = ChatMessage {
         kind: MessageKind::Link,
-        link_url: Some("https://zaloapp.com".into()),
+        ts: 1797911383519,
+        link_url: Some("https://s120.avatar.talk.zdn.vn/7/avatar.jpg".into()),
         link_title: Some("Minh An".into()),
         link_desc: Some(
             r#"{"phone":"0391234567","qrCodeUrl":"https://qr-talk.zdn.vn/example"}"#.into(),
         ),
         ..Default::default()
     };
+    assert!(paired(&text, &link));
+    let mut other = link.clone();
+    other.sender = "other".into();
+    assert!(!paired(&text, &other));
+    other = link.clone();
+    other.ts += 5000;
+    assert!(!paired(&text, &other));
+    other.link_url = Some("https://example.com".into());
+    assert!(embedded(&other).is_none());
+    other.link_url = Some("https://zaloapp.com".into());
+    assert!(embedded(&other).is_some());
     let mut cache = Cache::default();
     let _ = ctx.run(Default::default(), |ctx| {
         egui::CentralPanel::default().show(ctx, |ui| {
@@ -332,6 +374,9 @@ fn phone_card_pair_and_actions() {
             assert!(cache
                 .cards(ui, &text, None, "", &statuses, None, &blocked)
                 .is_empty());
+            let fallback = cache.cards(ui, &text, Some(&link), "", &statuses, None, &blocked);
+            assert_eq!(fallback.len(), 1);
+            assert!(!fallback[0].native && fallback[0].name == "Minh An");
             cache.finish(
                 "0391234567".into(),
                 Some(PhoneLookupResult {
@@ -344,9 +389,9 @@ fn phone_card_pair_and_actions() {
                     friendship: Status::Stranger,
                 }),
             );
-            assert!(cache
-                .cards(ui, &text, Some(&link), "", &statuses, None, &blocked)
-                .is_empty());
+            let merged = cache.cards(ui, &text, Some(&link), "", &statuses, None, &blocked);
+            assert_eq!(merged.len(), 1);
+            assert!(!merged[0].native && merged[0].active);
             let cards = cache.cards(ui, &text, None, "", &statuses, None, &blocked);
             assert!(cards[0].active && !cards[0].native && cards[0].status == Status::Stranger);
             let friends = HashSet::from(["42".to_owned()]);
