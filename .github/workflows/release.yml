@@ -5,6 +5,12 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      build_macos:
+        description: Build the macOS package too
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -61,6 +67,7 @@ jobs:
   macos:
     name: macOS universal (.dmg)
     needs: version
+    if: github.event_name == 'workflow_dispatch' && inputs.build_macos
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
@@ -83,7 +90,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: [version, windows, macos]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.windows.result == 'success' && (needs.macos.result == 'success' || needs.macos.result == 'skipped')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -136,7 +143,6 @@ jobs:
             echo '|---|---|'
             echo "| \`ZepLao-$VERSION-windows-x64-setup.exe\` | Windows 10/11, installer (English / Tiếng Việt) |"
             echo "| \`ZepLao-$VERSION-windows-x64-portable.zip\` | Windows 10/11, portable, no install |"
-            echo "| \`ZepLao-$VERSION-macos-universal.dmg\` | macOS 11+, Apple Silicon and Intel |"
             echo
             echo 'Syncing old messages from your phone requires [Zalo PC](https://zalo.me/pc) to be installed. The installers are not code-signed; see the README for the SmartScreen / Gatekeeper steps.'
             echo

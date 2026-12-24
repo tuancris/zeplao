@@ -843,6 +843,22 @@ impl ZaloGuiApp {
         }
     }
 
+    fn incoming_notification_viewport_builder(
+        title: &str,
+        position: Pos2,
+        size: [f32; 2],
+    ) -> egui::ViewportBuilder {
+        egui::ViewportBuilder::default()
+            .with_title(title)
+            .with_decorations(false)
+            .with_always_on_top()
+            .with_taskbar(false)
+            .with_resizable(false)
+            .with_active(false)
+            .with_position(position)
+            .with_inner_size(size)
+    }
+
     pub(super) fn render_toast_overlay(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         let is_locked = self.app_locked;
         let mask_avatar = self.should_mask_notifications();
@@ -895,14 +911,11 @@ impl ZaloGuiApp {
                 let popup_h = popup_layout_height(allow_interact);
                 let corner_pos = get_desktop_bottom_right_pos(ctx, popup_w, popup_h);
                 let vp_id = egui::ViewportId::from_hash_of("zalo_corner_notification_popup");
-                let builder = egui::ViewportBuilder::default()
-                    .with_title(POPUP_TITLE)
-                    .with_decorations(false)
-                    .with_always_on_top()
-                    .with_taskbar(false)
-                    .with_resizable(false)
-                    .with_position(corner_pos)
-                    .with_inner_size([popup_w, popup_h]);
+                let builder = Self::incoming_notification_viewport_builder(
+                    POPUP_TITLE,
+                    corner_pos,
+                    [popup_w, popup_h],
+                );
 
                 let tid_cl = popup.thread_id.clone();
                 let s_name = popup.sender_name.clone();
@@ -14026,4 +14039,20 @@ fn extract_markdown_links_inline(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod notification_viewport_tests {
+    use super::*;
+
+    #[test]
+    fn incoming_notification_does_not_take_focus_when_created() {
+        let builder = ZaloGuiApp::incoming_notification_viewport_builder(
+            "notification-test",
+            Pos2::ZERO,
+            [320.0, 120.0],
+        );
+
+        assert_eq!(builder.active, Some(false));
+    }
 }

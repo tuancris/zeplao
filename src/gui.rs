@@ -4822,6 +4822,13 @@ impl ZaloGuiApp {
                             }
                         }
                         crate::chat::deduplicate_threads(&mut self.threads, Some(&live_ids));
+                        // A merged/deleted conversation can leave an old ID in the in-memory
+                        // unread ledger. Keep the badge and unread list scoped to live threads.
+                        prune_unread_counts_to_threads(&mut self.unread_counts, &self.threads);
+                        prune_unread_counts_to_threads(
+                            &mut self.reaction_unread_counts,
+                            &self.threads,
+                        );
                         // Restore selected thread by exact `id` first so contacts sharing the
                         // same Zalo display name never jump to each other's chat window (#63).
                         if let Some(prev) = prev_selected {
@@ -9087,32 +9094,80 @@ impl TrayMessageAlerts {
     }
 }
 
-/// Count incoming messages newer than each thread's read-point.
+/// Count unread messages newer than each thread's read-point, including explicit unread marks.
 ///
 /// Threads without a read-point, and message ids that cannot be ordered against it,
-/// count as read: a freshly loaded history must not light up as unread (#1445).
+/// count as read unless an explicit unread marker or unread message id is present
+/// (#1445).
 fn unread_counts_from_read_points(threads: &[Thread]) -> HashMap<String, usize> {
     let mut counts = HashMap::new();
     for thread in threads {
-        let Some(seen) = thread.unread.last_seen_id.as_deref().filter(|s| !s.is_empty()) else {
-            continue;
-        };
-        let unread = thread
-            .messages
-            .iter()
-            .filter(|m| {
-                !m.is_outgoing && m.unread_policy.counts_unread()
-                    && m.kind != crate::message_model::MessageKind::System
-                    && crate::unread::compare_ids(&m.id, seen)
-                        == Some(std::cmp::Ordering::Greater)
+        let seen = thread.unread.last_seen_id.as_deref().filter(|s| !s.is_empty());
+        let unread = seen
+            .map(|seen| {
+                thread
+                    .messages
+                    .iter()
+                    .filter(|m| {
+                        !m.is_outgoing && m.unread_policy.counts_unread()
+                            && m.kind != crate::message_model::MessageKind::System
+                            && crate::unread::compare_ids(&m.id, seen)
+                                == Some(std::cmp::Ordering::Greater)
+                    })
+                    .count()
             })
-            .count()
-            .max(thread.unread.count());
+            .unwrap_or_default()
+            .max(thread.unread.count())
+            .max(usize::from(thread.unread.marked_unread));
         if unread > 0 {
             counts.insert(thread.id.clone(), unread);
         }
     }
     counts
+}
+
+fn prune_unread_counts_to_threads(counts: &mut HashMap<String, usize>, threads: &[Thread]) {
+    let live_ids: HashSet<&str> = threads.iter().map(|thread| thread.id.as_str()).collect();
+    counts.retain(|thread_id, _| live_ids.contains(thread_id.as_str()));
+}
+
+#[cfg(test)]
+mod unread_count_tests {
+    use super::*;
+
+    #[test]
+    fn initial_unread_map_keeps_manually_marked_thread_without_read_cursor() {
+        let thread = Thread {
+            id: "thread-marked".into(),
+            unread: crate::unread::UnreadState {
+                marked_unread: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert_eq!(
+            unread_counts_from_read_points(&[thread]).get("thread-marked"),
+            Some(&1)
+        );
+    }
+
+    #[test]
+    fn stale_unread_entries_are_removed_after_thread_merge_or_removal() {
+        let threads = vec![Thread {
+            id: "live".into(),
+            ..Default::default()
+        }];
+        let mut counts = HashMap::from([
+            ("live".to_owned(), 1),
+            ("merged-old-id".to_owned(), 1),
+            ("removed".to_owned(), 2),
+        ]);
+
+        prune_unread_counts_to_threads(&mut counts, &threads);
+
+        assert_eq!(counts, HashMap::from([("live".to_owned(), 1)]));
+    }
 }
 
 

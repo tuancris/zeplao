@@ -1465,9 +1465,7 @@ impl ZaloGuiApp {
                                 .threads
                                 .iter()
                                 .filter(|t| {
-                                    self.thread_is_unread(&t.id)
-                                        && self.thread_filter.accepts(t.is_group)
-                                        && self.thread_passes_active_folder(t)
+                                    (self.thread_is_unread(&t.id) || t.unread.has_badge())
                                         && !self.is_thread_hidden(&t.id, t.presentation.hidden)
                                 })
                                 .count();
@@ -1647,16 +1645,18 @@ impl ZaloGuiApp {
                             if thread_hidden && !self.unlocked_hidden_threads.contains(&t.id) {
                                 return false;
                             }
-                            let is_unread = self.thread_is_unread(&t.id);
-                            let pass_filter = self.thread_filter.accepts(t.is_group)
-                                && passes_unread_filter(
-                                    unread_only,
-                                    is_unread,
-                                    &t.id,
-                                    self.unread_filter_keep.as_deref(),
-                                );
+                            let is_unread = self.thread_is_unread(&t.id) || t.unread.has_badge();
+                            let pass_filter = passes_unread_filter(
+                                unread_only,
+                                is_unread,
+                                &t.id,
+                                self.unread_filter_keep.as_deref(),
+                            );
                             // Chat Folders (WaveA3): folder active lọc thêm theo rule.
-                            let pass_folder = self.thread_passes_active_folder(t);
+                            // The unread view is a cross-folder inbox. Keeping the active
+                            // folder/type filters here made the global unread badge disagree
+                            // with the list and could hide the only unread conversation.
+                            let pass_folder = unread_only || self.thread_passes_active_folder(t);
                             let not_hidden = !thread_hidden || !query.is_empty();
                             // Like official Zalo: hide contacts that have never had any messages unless
                             // actively searching, explicitly enabled in settings, or currently selected.
@@ -1669,7 +1669,11 @@ impl ZaloGuiApp {
                                 || *idx == self.selected_thread_index;
 
                             pass_filter
-                                && pass_folder
+                                && passes_unread_scope(
+                                    unread_only,
+                                    self.thread_filter.accepts(t.is_group),
+                                    pass_folder,
+                                )
                                 && not_hidden
                                 && has_messages
                                 && (query.is_empty()
@@ -11741,6 +11745,11 @@ fn passes_unread_filter(unread_only: bool, is_unread: bool, id: &str, keep: Opti
     !unread_only || is_unread || keep == Some(id)
 }
 
+/// Unread mode deliberately bypasses secondary type and folder filters.
+fn passes_unread_scope(unread_only: bool, passes_type: bool, passes_folder: bool) -> bool {
+    unread_only || (passes_type && passes_folder)
+}
+
 struct UnreadFilterRow {
     clicked: bool,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -11847,5 +11856,15 @@ mod unread_filter_tests {
         assert!(ThreadFilter::All.accepts(true) && ThreadFilter::All.accepts(false));
         assert!(ThreadFilter::Groups.accepts(true) && !ThreadFilter::Groups.accepts(false));
         assert!(ThreadFilter::Direct.accepts(false) && !ThreadFilter::Direct.accepts(true));
+    }
+
+    #[test]
+    fn unread_filter_finds_conversations_outside_the_active_type_and_folder() {
+        assert!(passes_unread_scope(true, false, false));
+        assert!(passes_unread_scope(true, true, false));
+        assert!(passes_unread_scope(true, false, true));
+        assert!(!passes_unread_scope(false, false, true));
+        assert!(!passes_unread_scope(false, true, false));
+        assert!(passes_unread_scope(false, true, true));
     }
 }

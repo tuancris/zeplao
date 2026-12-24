@@ -3,6 +3,14 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.42] - 2026-12-24
+
+### Fixed
+
+- The unread filter now searches across conversation types and folders, and includes manually marked unread conversations after loading.
+- Incoming notification popups no longer take keyboard focus away from the message composer when they appear.
+- Removed unread badge entries for conversations that no longer exist after thread merging.
+
 ## [1.1.41] - 2026-12-24
 
 ### Added
