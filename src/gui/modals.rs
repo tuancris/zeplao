@@ -351,6 +351,7 @@ impl ZaloGuiApp {
         self.in_chat_search_open = false;
         self.filter_starred_only = false;
         self.thread_filter = ThreadFilter::All;
+        self.unread_only = false;
         self.settings.active_chat_folder.clear();
         if let Some(idx) = existing {
             if self.is_thread_hidden_locked(&uid, self.threads[idx].presentation.hidden) {
@@ -12397,6 +12398,7 @@ impl ZaloGuiApp {
                         self.selected_thread_index = idx;
                         self.contacts_view_open = false;
                         self.thread_filter = ThreadFilter::All;
+                        self.unread_only = false;
                         if is_grp {
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::LoadGroupHistory {

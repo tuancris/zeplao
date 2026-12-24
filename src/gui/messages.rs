@@ -5121,6 +5121,7 @@ fn check_bubble_double_click_reply(
 }
 
 pub(super) fn render_chat_bubble(
+    reactor_name: &dyn Fn(&str) -> String,
     cards: &[super::phone_cards::Card],
     ui: &mut egui::Ui,
     msg: &ChatMessage,
@@ -5601,7 +5602,7 @@ pub(super) fn render_chat_bubble(
                                 card_action = card.draw(ui, content_width, sticker_textures, loading_stickers).or(card_action.take());
                             }
                             render_translation(ui, msg, pal);
-                            if let Some(act) = render_reactions(ui, msg, pal, emoji_textures) {
+                            if let Some(act) = render_reactions(reactor_name, ui, msg, pal, emoji_textures) {
                                 reaction_action = Some(act);
                             }
                             let is_pending_or_failed = matches!(
@@ -5840,7 +5841,7 @@ pub(super) fn render_chat_bubble(
                                 card_action = card.draw(ui, content_width, sticker_textures, loading_stickers).or(card_action.take());
                             }
                             render_translation(ui, msg, pal);
-                            if let Some(act) = render_reactions(ui, msg, pal, emoji_textures) {
+                            if let Some(act) = render_reactions(reactor_name, ui, msg, pal, emoji_textures) {
                                 reaction_action = Some(act);
                             }
                             if show_timestamp && !has_sticker && !is_frameless_photo {
@@ -7371,6 +7372,7 @@ pub(super) fn render_translation(ui: &mut egui::Ui, msg: &ChatMessage, pal: &The
 }
 
 pub(super) fn render_reactions(
+    reactor_name: &dyn Fn(&str) -> String,
     ui: &mut egui::Ui,
     msg: &ChatMessage,
     pal: &ThemePalette,
@@ -7481,31 +7483,69 @@ pub(super) fn render_reactions(
                 pill_resp
                     .on_hover_cursor(CursorIcon::PointingHand)
                     .on_hover_ui(|ui| {
-                        // Per-reaction breakdown with the real icons instead of plain text.
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(10.0, 0.0);
-                            for (emoji, count) in &items {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
-                                    match emoji_textures.get(emoji_to_tex_key(emoji)) {
-                                        Some(tex) => {
-                                            ui.add(
-                                                egui::Image::new(tex)
-                                                    .fit_to_exact_size(Vec2::splat(18.0)),
-                                            );
-                                        }
-                                        None => {
-                                            ui.label(RichText::new(emoji).size(14.0));
-                                        }
+                        ui.set_max_width(300.0);
+                        for (emoji, count) in &items {
+                            let names = reaction_names(&msg.reaction_summaries, emoji, *count, reactor_name);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(3.0, 0.0);
+                                match emoji_textures.get(emoji_to_tex_key(emoji)) {
+                                    Some(tex) => {
+                                        ui.add(
+                                            egui::Image::new(tex)
+                                                .fit_to_exact_size(Vec2::splat(18.0)),
+                                        );
                                     }
-                                    ui.label(RichText::new(count.to_string()).size(12.5).strong());
-                                });
-                            }
-                        });
+                                    None => {
+                                        ui.label(RichText::new(emoji).size(14.0));
+                                    }
+                                }
+                                ui.add(egui::Label::new(RichText::new(names).size(13.0)).wrap());
+                            });
+                        }
                     });
             }
         }
     });
 
     action
+}
+
+fn reaction_names(
+    summaries: &[crate::reactions::ReactionSummary],
+    emoji: &str,
+    total: u64,
+    name: &dyn Fn(&str) -> String,
+) -> String {
+    let mut remaining = total;
+    let mut labels = Vec::new();
+    for summary in summaries.iter().filter(|s| s.emoji == emoji && s.count > 0) {
+        for id in &summary.reactor_ids {
+            if labels.len() == 6 {
+                labels.push("… (bấm để xem thêm)".to_owned());
+                return labels.join(", ");
+            }
+            let n = summary.reactor_counts.get(id).copied().unwrap_or(1);
+            remaining = remaining.saturating_sub(n);
+            let who = name(id);
+            labels.push(if n > 1 { format!("{who} ×{n}") } else { who });
+        }
+    }
+    if remaining > 0 {
+        labels.push(format!("Chưa rõ người thả ({remaining})"));
+    }
+    labels.join(", ")
+}
+
+#[test]
+fn hover_names_match_reaction_and_preserve_unknown_counts() {
+    let rows = [crate::reactions::ReactionSummary {
+        emoji: "🤣".into(),
+        count: 4,
+        reactor_ids: vec!["42".into(), "0".into()],
+        reactor_counts: [("42".into(), 2)].into(),
+        ..Default::default()
+    }];
+    let resolve = |id: &str| if id == "42" { "Đạt".to_owned() } else { "Bạn".to_owned() };
+    assert_eq!(reaction_names(&rows, "🤣", 4, &resolve), "Đạt ×2, Bạn, Chưa rõ người thả (1)");
+    assert_eq!(reaction_names(&rows, "❤", 1, &resolve), "Chưa rõ người thả (1)");
 }

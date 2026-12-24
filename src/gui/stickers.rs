@@ -21,6 +21,16 @@ pub(super) enum ThreadFilter {
     Groups,
 }
 
+impl ThreadFilter {
+    pub(super) fn accepts(self, is_group: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Direct => !is_group,
+            Self::Groups => is_group,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PresetSticker {
     pub(super) sticker_id: u64,

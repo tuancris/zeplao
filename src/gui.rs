@@ -2065,6 +2065,8 @@ pub struct ZaloGuiApp {
     reaction_inbox: crate::reactions::ReactionInbox,
     selected_thread_index: usize,
     thread_filter: ThreadFilter,
+    unread_only: bool,
+    unread_filter_keep: Option<String>,
     search_query: String,
     input_message: String,
     status_msg: String,
@@ -2573,6 +2575,8 @@ impl ZaloGuiApp {
             reaction_inbox: crate::reactions::ReactionInbox::default(),
 
             selected_thread_index,            thread_filter: ThreadFilter::All,
+            unread_only: false,
+            unread_filter_keep: None,
             search_query: String::new(),
             input_message: String::new(),
             voice_playback: None,

@@ -16,35 +16,42 @@ struct ReactorRow {
     icons: Vec<(String, u64)>,
 }
 
-impl ZaloGuiApp {
-    /// Resolve a reactor id to a display name and avatar from data already loaded in the app.
-    fn reactor_identity(&self, thread_idx: usize, id: &str) -> (String, Option<String>) {
-        if id == "0" || (!self.user_uin.is_empty() && id == self.user_uin) {
-            let name = if self.user_name.is_empty() {
-                "Bạn".to_string()
-            } else {
-                self.user_name.clone()
-            };
-            return (name, self.user_avatar.clone());
-        }
-        if let Some(thread) = self.threads.get(thread_idx) {
-            let member = self
-                .group_members_map
-                .get(&thread.id)
-                .into_iter()
-                .flatten()
-                .chain(thread.presentation.members.iter())
-                .find(|m| m.id == id && !m.name.is_empty());
-            if let Some(m) = member {
-                return (m.name.clone(), m.avatar.clone());
-            }
-        }
-        if let Some(t) = self.threads.iter().find(|t| !t.is_group && t.id == id) {
-            return (t.name.clone(), t.avatar.clone());
-        }
-        ("Người dùng Zalo".to_string(), None)
+/// Resolve a reactor id to a display name and avatar from data already loaded in the app.
+pub(super) fn reactor_identity(
+    user_uin: &str,
+    user_name: &str,
+    user_avatar: &Option<String>,
+    threads: &[Thread],
+    group_members_map: &HashMap<String, Vec<crate::chat::SidebarMember>>,
+    thread_idx: usize,
+    id: &str,
+) -> (String, Option<String>) {
+    if id == "0" || (!user_uin.is_empty() && id == user_uin) {
+        let name = if user_name.is_empty() {
+            "Bạn".to_string()
+        } else {
+            user_name.to_owned()
+        };
+        return (name, user_avatar.clone());
     }
+    if let Some(thread) = threads.get(thread_idx) {
+        let member = group_members_map
+            .get(&thread.id)
+            .into_iter()
+            .flatten()
+            .chain(thread.presentation.members.iter())
+            .find(|m| m.id == id && !m.name.is_empty());
+        if let Some(m) = member {
+            return (m.name.clone(), m.avatar.clone());
+        }
+    }
+    if let Some(t) = threads.iter().find(|t| !t.is_group && t.id == id) {
+        return (t.name.clone(), t.avatar.clone());
+    }
+    ("Người dùng Zalo".to_string(), None)
+}
 
+impl ZaloGuiApp {
     pub(super) fn render_reactions_dialog(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
         let Some((thread_id, msg_id)) = self.reactions_dialog.clone() else {
             return;
@@ -88,7 +95,15 @@ impl ZaloGuiApp {
                 let n = s.reactor_counts.get(id).copied().unwrap_or(1);
                 known += n;
                 let idx = *index_by_id.entry(id.clone()).or_insert_with(|| {
-                    let (name, avatar) = self.reactor_identity(thread_idx, id);
+                    let (name, avatar) = reactor_identity(
+                        &self.user_uin,
+                        &self.user_name,
+                        &self.user_avatar,
+                        &self.threads,
+                        &self.group_members_map,
+                        thread_idx,
+                        id,
+                    );
                     rows.push(ReactorRow {
                         name,
                         avatar,
@@ -159,13 +174,11 @@ impl ZaloGuiApp {
                         }
                     }
                     if total > 0 {
-                        let clear_btn = ui.add(
-                            egui::Button::new(
-                                RichText::new("✕ Bỏ thả cảm xúc")
-                                    .size(12.0)
-                                    .color(pal.danger_text),
-                            ),
-                        );
+                        let clear_btn = ui.add(egui::Button::new(
+                            RichText::new("✕ Bỏ thả cảm xúc")
+                                .size(12.0)
+                                .color(pal.danger_text),
+                        ));
                         if clear_btn.clicked() {
                             self.status_msg = "Đang bỏ thả cảm xúc…".into();
                             if let Some(tx) = WORKER_TX.get() {

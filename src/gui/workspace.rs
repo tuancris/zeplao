@@ -672,6 +672,7 @@ impl ZaloGuiApp {
                         self.feed_modal_open = false;
                         self.contacts_view_open = false;
                         self.thread_filter = ThreadFilter::All;
+                        self.unread_only = false;
                     }
 
                     ui.add_space(6.0);
@@ -1444,50 +1445,40 @@ impl ZaloGuiApp {
                                         }
                                     }
                                 }
-
-                                let pinned_cnt = self
-                                    .threads
-                                    .iter()
-                                    .filter(|t| {
-                                        t.name.contains("Cloud của tôi")
-                                            || t.presentation.pinned
-                                            || self.settings.pinned_threads.contains(&t.id)
-                                            || crate::chat::is_pinned_in_list(
-                                                &t.id,
-                                                t.is_group,
-                                                &self.settings.pinned_threads,
-                                            )
-                                    })
-                                    .count();
-                                if pinned_cnt > 0 {
-                                    let full_lbl = format!("Đã ghim ({pinned_cnt})");
-                                    let short_lbl = format!("Ghim ({pinned_cnt})");
-                                    let (full_w, short_w) = ui.fonts(|f| {
-                                        (
-                                            f.layout_no_wrap(full_lbl.clone(), FontId::proportional(11.0), pal.text_muted).size().x,
-                                            f.layout_no_wrap(short_lbl.clone(), FontId::proportional(11.0), pal.text_muted).size().x,
-                                        )
-                                    });
-                                    ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                        let avail = ui.available_width();
-                                        if avail >= full_w + 4.0 {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(full_lbl).size(11.0).color(pal.text_muted),
-                                                )
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                            );
-                                        } else if avail >= short_w + 4.0 {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(short_lbl).size(11.0).color(pal.text_muted),
-                                                )
-                                                .wrap_mode(egui::TextWrapMode::Extend),
-                                            );
-                                        }
-                                    });
-                                }
                             });
+
+                            let pinned_cnt = self
+                                .threads
+                                .iter()
+                                .filter(|t| {
+                                    t.name.contains("Cloud của tôi")
+                                        || t.presentation.pinned
+                                        || self.settings.pinned_threads.contains(&t.id)
+                                        || crate::chat::is_pinned_in_list(
+                                            &t.id,
+                                            t.is_group,
+                                            &self.settings.pinned_threads,
+                                        )
+                                })
+                                .count();
+                            let unread_cnt = self
+                                .threads
+                                .iter()
+                                .filter(|t| {
+                                    self.thread_is_unread(&t.id)
+                                        && self.thread_filter.accepts(t.is_group)
+                                        && self.thread_passes_active_folder(t)
+                                        && !self.is_thread_hidden(&t.id, t.presentation.hidden)
+                                })
+                                .count();
+                            ui.add_space(4.0);
+                            if unread_filter_row(ui, pal, unread_cnt, self.unread_only, pinned_cnt)
+                                .clicked
+                            {
+                                self.unread_only = !self.unread_only;
+                                self.unread_filter_keep = None;
+                            }
+                            ui.add_space(4.0);
                             // Chat Folders (WaveA3): hàng tab thứ 2, scroll ngang.
                             // "" = Tất cả; mỗi folder hiện badge unread riêng.
                             if !self.settings.chat_folders.is_empty() {
@@ -1583,6 +1574,8 @@ impl ZaloGuiApp {
                     }
                 }
 
+                // The collapsed rail has no filter controls, so it always lists everything.
+                let unread_only = self.unread_only && !sidebar_is_rail;
                 // Sidebar cache (#135): skip re-filter+sort every frame unless
                 // query/filter/threads/selected changed or 500ms passed.
                 let cache_key_fingerprint: u64 = {
@@ -1594,6 +1587,13 @@ impl ZaloGuiApp {
                         t.preview.hash(&mut h);
                         t.messages.len().hash(&mut h);
                     });
+                    unread_only.hash(&mut h);
+                    if unread_only {
+                        self.unread_filter_keep.hash(&mut h);
+                        for t in &self.threads {
+                            self.thread_is_unread(&t.id).hash(&mut h);
+                        }
+                    }
                     if let Some(t) = self.threads.get(self.selected_thread_index) {
                         t.id.hash(&mut h);
                     }
@@ -1647,11 +1647,14 @@ impl ZaloGuiApp {
                             if thread_hidden && !self.unlocked_hidden_threads.contains(&t.id) {
                                 return false;
                             }
-                            let pass_filter = match self.thread_filter {
-                                ThreadFilter::All => true,
-                                ThreadFilter::Direct => !t.is_group,
-                                ThreadFilter::Groups => t.is_group,
-                            };
+                            let is_unread = self.thread_is_unread(&t.id);
+                            let pass_filter = self.thread_filter.accepts(t.is_group)
+                                && passes_unread_filter(
+                                    unread_only,
+                                    is_unread,
+                                    &t.id,
+                                    self.unread_filter_keep.as_deref(),
+                                );
                             // Chat Folders (WaveA3): folder active lọc thêm theo rule.
                             let pass_folder = self.thread_passes_active_folder(t);
                             let not_hidden = !thread_hidden || !query.is_empty();
@@ -1662,6 +1665,7 @@ impl ZaloGuiApp {
                                 || t.name.contains("Cloud của tôi")
                                 || self.settings.show_all_contacts
                                 || !query.is_empty()
+                                || is_unread
                                 || *idx == self.selected_thread_index;
 
                             pass_filter
@@ -2624,13 +2628,18 @@ impl ZaloGuiApp {
                             }
                         }
 
-                        if !query.is_empty() && filtered_indices.is_empty() && msg_hits.is_empty() {
+                        if (!query.is_empty() || unread_only)
+                            && filtered_indices.is_empty()
+                            && msg_hits.is_empty()
+                        {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(32.0);
                                 ui.label(
-                                    RichText::new(
-                                        "Không tìm thấy hội thoại hoặc tin nhắn phù hợp.",
-                                    )
+                                    RichText::new(if query.is_empty() {
+                                        "Không có tin nhắn chưa đọc."
+                                    } else {
+                                        "Không tìm thấy hội thoại hoặc tin nhắn phù hợp."
+                                    })
                                     .size(12.5)
                                     .color(pal.text_muted),
                                 );
@@ -2663,6 +2672,9 @@ impl ZaloGuiApp {
                     } else {
                         if self.selected_thread_index != resolved_idx {
                             self.switch_thread_with_draft(resolved_idx);
+                        }
+                        if self.unread_only {
+                            self.unread_filter_keep = Some(tid.clone());
                         }
                         self.reaction_unread_counts.remove(&tid);
                         self.unread_counts.remove(&tid);
@@ -7564,6 +7576,10 @@ impl ZaloGuiApp {
                                                         &self.blocked_contacts,
                                                     );
                                                     if let Some(action) = render_chat_bubble(
+                                                        &|id| super::reactions_dialog::reactor_identity(
+                                                            &self.user_uin, &self.user_name, &self.user_avatar,
+                                                            &self.threads, &self.group_members_map, self.selected_thread_index, id,
+                                                        ).0,
                                                         &cards,
                                                         ui,
                                                         msg,
@@ -11323,6 +11339,10 @@ impl ZaloGuiApp {
         f.only_direct || f.only_groups || f.only_unread || !f.labels.is_empty()
     }
 
+    pub(super) fn thread_is_unread(&self, id: &str) -> bool {
+        self.unread_counts.get(id).copied().unwrap_or(0) > 0
+    }
+
     /// Tổng unread của mọi thread lọt folder (badge trên tab).
     pub(super) fn folder_unread_count(&self, f: &crate::gui::ChatFolder) -> usize {
         self.threads
@@ -11712,5 +11732,120 @@ fn phone_search_action_stays_below_number() {
                 });
             });
         }
+    }
+}
+
+/// The conversation opened from the unread list stays listed after it is marked read,
+/// so the row does not vanish under the pointer.
+fn passes_unread_filter(unread_only: bool, is_unread: bool, id: &str, keep: Option<&str>) -> bool {
+    !unread_only || is_unread || keep == Some(id)
+}
+
+struct UnreadFilterRow {
+    clicked: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    chip: Rect,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pinned: Option<Rect>,
+}
+
+/// Unread toggle on the left, pinned total on the right, sharing one center line.
+fn unread_filter_row(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    unread: usize,
+    active: bool,
+    pinned: usize,
+) -> UnreadFilterRow {
+    let right = ui.max_rect().right();
+    let row = ui.horizontal(|ui| {
+        ZaloGuiApp::folder_tab_chip(ui, pal, "Chưa đọc", unread, active)
+    });
+    let chip = row.response.rect;
+    let mut pinned_rect = None;
+    if pinned > 0 {
+        let text = ui.painter().layout_no_wrap(
+            format!("Đã ghim ({pinned})"),
+            FontId::proportional(12.0),
+            pal.text_muted,
+        );
+        let rect = egui::Align2::RIGHT_CENTER
+            .anchor_size(Pos2::new(right, chip.center().y), text.size());
+        if rect.left() >= chip.right() + 8.0 {
+            ui.painter().galley(rect.min, text, pal.text_muted);
+            pinned_rect = Some(rect);
+        }
+    }
+    UnreadFilterRow { clicked: row.inner, chip, pinned: pinned_rect }
+}
+
+#[cfg(test)]
+mod unread_filter_tests {
+    use super::*;
+
+    #[test]
+    fn pinned_total_lines_up_with_unread_toggle() {
+        for width in [190.0, 240.0, 305.0, 380.0] {
+            for pal in [ThemePalette::light(), ThemePalette::dark()] {
+                for (unread, pinned) in [(0, 1), (8, 1), (128, 12)] {
+                    let ctx = egui::Context::default();
+                    let _ = ctx.run(Default::default(), |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            ui.set_max_width(width);
+                            let bounds = ui.max_rect();
+                            let row = unread_filter_row(ui, &pal, unread, false, pinned);
+                            let label = row.pinned.expect("pinned total fits");
+                            assert!((label.center().y - row.chip.center().y).abs() < 0.5);
+                            assert!((label.right() - bounds.right()).abs() < 0.5);
+                            assert!((row.chip.left() - bounds.left()).abs() < 0.5);
+                            assert!(label.left() >= row.chip.right() + 8.0);
+                            assert!(unread_filter_row(ui, &pal, unread, true, 0).pinned.is_none());
+                        });
+                    });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clicking_the_toggle_reports_one_click() {
+        let ctx = egui::Context::default();
+        let pal = ThemePalette::dark();
+        let mut chip = Rect::NOTHING;
+        let mut clicks = 0;
+        let mut frame = |events: Vec<egui::Event>, chip: &mut Rect| {
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let row = unread_filter_row(ui, &pal, 3, false, 1);
+                    *chip = row.chip;
+                    clicks += usize::from(row.clicked);
+                });
+            });
+        };
+        frame(vec![], &mut chip);
+        let pos = chip.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![egui::Event::PointerMoved(pos)], &mut chip);
+        frame(vec![button(true)], &mut chip);
+        frame(vec![button(false)], &mut chip);
+        frame(vec![], &mut chip);
+        assert_eq!(clicks, 1);
+    }
+
+    #[test]
+    fn unread_filter_keeps_only_unread_and_the_opened_chat() {
+        assert!(passes_unread_filter(false, false, "a", None));
+        assert!(passes_unread_filter(true, true, "a", None));
+        assert!(!passes_unread_filter(true, false, "a", None));
+        assert!(passes_unread_filter(true, false, "a", Some("a")));
+        assert!(!passes_unread_filter(true, false, "b", Some("a")));
+        assert!(ThreadFilter::All.accepts(true) && ThreadFilter::All.accepts(false));
+        assert!(ThreadFilter::Groups.accepts(true) && !ThreadFilter::Groups.accepts(false));
+        assert!(ThreadFilter::Direct.accepts(false) && !ThreadFilter::Direct.accepts(true));
     }
 }

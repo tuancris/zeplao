@@ -3,6 +3,17 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.41] - 2026-12-24
+
+### Added
+
+- Nút **Chưa đọc** trên danh sách hội thoại, dùng kết hợp được với Tất cả, Cá nhân, Nhóm và thư mục chat. Hội thoại vừa mở vẫn nằm trong danh sách cho đến khi mở hội thoại khác.
+
+### Fixed
+
+- Rê chuột lên biểu cảm để xem tên người thả và số lượt của từng người.
+- Căn số hội thoại đã ghim thẳng hàng với nút lọc, không còn lệch so với các tab.
+
 ## [1.1.40] - 2026-12-22
 
 ### Fixed
