@@ -3,6 +3,12 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.43] - 2026-12-25
+
+### Fixed
+
+- Made the **Đã ghim** sidebar count clickable to list pinned messages from local message history, with navigation to the matching conversation.
+
 ## [1.1.42] - 2026-12-24
 
 ### Fixed

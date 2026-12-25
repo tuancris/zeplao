@@ -1451,7 +1451,7 @@ impl ZaloGuiApp {
                                 .threads
                                 .iter()
                                 .filter(|t| {
-                                    t.name.contains("Cloud của tôi")
+                                    t.messages.iter().any(|m| m.is_pinned)
                                         || t.presentation.pinned
                                         || self.settings.pinned_threads.contains(&t.id)
                                         || crate::chat::is_pinned_in_list(
@@ -1470,11 +1470,25 @@ impl ZaloGuiApp {
                                 })
                                 .count();
                             ui.add_space(4.0);
-                            if unread_filter_row(ui, pal, unread_cnt, self.unread_only, pinned_cnt)
-                                .clicked
-                            {
+                            let filter_row = unread_filter_row(
+                                ui,
+                                pal,
+                                unread_cnt,
+                                self.unread_only,
+                                pinned_cnt,
+                            );
+                            if filter_row.clicked {
                                 self.unread_only = !self.unread_only;
                                 self.unread_filter_keep = None;
+                            }
+                            if filter_row.pinned_clicked {
+                                self.unread_only = false;
+                                self.search_query = if self.search_query.trim() == "is:pinned" {
+                                    String::new()
+                                } else {
+                                    "is:pinned".to_string()
+                                };
+                                self.in_chat_search_open = false;
                             }
                             ui.add_space(4.0);
                             // Chat Folders (WaveA3): hàng tab thứ 2, scroll ngang.
@@ -2627,7 +2641,12 @@ impl ZaloGuiApp {
                                     .on_hover_text(m_text)
                                     .clicked()
                                 {
-                                    clicked_msg_hit = Some((*t_idx, query.clone()));
+                                    let in_chat_query = if query == "is:pinned" {
+                                        m_text.clone()
+                                    } else {
+                                        query.clone()
+                                    };
+                                    clicked_msg_hit = Some((*t_idx, in_chat_query));
                                 }
                             }
                         }
@@ -11752,13 +11771,14 @@ fn passes_unread_scope(unread_only: bool, passes_type: bool, passes_folder: bool
 
 struct UnreadFilterRow {
     clicked: bool,
+    pinned_clicked: bool,
     #[cfg_attr(not(test), allow(dead_code))]
     chip: Rect,
     #[cfg_attr(not(test), allow(dead_code))]
     pinned: Option<Rect>,
 }
 
-/// Unread toggle on the left, pinned total on the right, sharing one center line.
+/// Unread toggle and pinned-message search share one center line.
 fn unread_filter_row(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
@@ -11772,6 +11792,7 @@ fn unread_filter_row(
     });
     let chip = row.response.rect;
     let mut pinned_rect = None;
+    let mut pinned_clicked = false;
     if pinned > 0 {
         let text = ui.painter().layout_no_wrap(
             format!("Đã ghim ({pinned})"),
@@ -11781,11 +11802,27 @@ fn unread_filter_row(
         let rect = egui::Align2::RIGHT_CENTER
             .anchor_size(Pos2::new(right, chip.center().y), text.size());
         if rect.left() >= chip.right() + 8.0 {
-            ui.painter().galley(rect.min, text, pal.text_muted);
+            let response = ui.interact(
+                rect.expand2(Vec2::new(5.0, 4.0)),
+                ui.id().with("pinned_messages_filter"),
+                Sense::click(),
+            );
+            let color = if response.clicked() {
+                pal.primary_hover
+            } else if response.hovered() {
+                pal.text_primary
+            } else {
+                pal.text_muted
+            };
+            ui.painter().galley(rect.min, text, color);
+            pinned_clicked = response
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text("Lọc các tin nhắn đã ghim")
+                .clicked();
             pinned_rect = Some(rect);
         }
     }
-    UnreadFilterRow { clicked: row.inner, chip, pinned: pinned_rect }
+    UnreadFilterRow { clicked: row.inner, pinned_clicked, chip, pinned: pinned_rect }
 }
 
 #[cfg(test)]
@@ -11843,6 +11880,36 @@ mod unread_filter_tests {
         frame(vec![button(true)], &mut chip);
         frame(vec![button(false)], &mut chip);
         frame(vec![], &mut chip);
+        assert_eq!(clicks, 1);
+    }
+
+    #[test]
+    fn clicking_pinned_total_reports_one_click() {
+        let ctx = egui::Context::default();
+        let pal = ThemePalette::dark();
+        let mut pinned = Rect::NOTHING;
+        let mut clicks = 0;
+        let mut frame = |events: Vec<egui::Event>, pinned: &mut Rect| {
+            let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let row = unread_filter_row(ui, &pal, 3, false, 1);
+                    *pinned = row.pinned.expect("pinned filter fits");
+                    clicks += usize::from(row.pinned_clicked);
+                });
+            });
+        };
+        frame(vec![], &mut pinned);
+        let pos = pinned.center();
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        frame(vec![egui::Event::PointerMoved(pos)], &mut pinned);
+        frame(vec![button(true)], &mut pinned);
+        frame(vec![button(false)], &mut pinned);
+        frame(vec![], &mut pinned);
         assert_eq!(clicks, 1);
     }
 
