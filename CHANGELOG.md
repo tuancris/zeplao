@@ -3,6 +3,13 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.44] - 2026-12-25
+
+### Fixed
+
+- Khôi phục nút **Đã ghim** trên thanh hội thoại (tính cả **Cloud của tôi** và các hội thoại người dùng đã ghim).
+- Bấm **Đã ghim** bật/tắt chế độ lọc danh sách chỉ hiển thị các hội thoại đã ghim, hiển thị rõ trạng thái đang lọc giống nút **Chưa đọc**.
+
 ## [1.1.43] - 2026-12-25
 
 ### Fixed

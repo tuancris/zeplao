@@ -6232,7 +6232,7 @@ dependencies = [
 
 [[package]]
 name = "zeplao"
-version = "1.1.43"
+version = "1.1.44"
 dependencies = [
  "aes 0.8.4",
  "aes-gcm",

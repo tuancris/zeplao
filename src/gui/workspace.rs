@@ -673,6 +673,7 @@ impl ZaloGuiApp {
                         self.contacts_view_open = false;
                         self.thread_filter = ThreadFilter::All;
                         self.unread_only = false;
+                        self.pinned_only = false;
                     }
 
                     ui.add_space(6.0);
@@ -1413,6 +1414,7 @@ impl ZaloGuiApp {
                                     if tab_resp.on_hover_cursor(CursorIcon::PointingHand).clicked()
                                     {
                                         self.thread_filter = filter;
+                                        self.pinned_only = false;
                                         if filter == ThreadFilter::Groups {
                                             if let Some((gidx, gthread)) = self
                                                 .threads
@@ -1451,14 +1453,8 @@ impl ZaloGuiApp {
                                 .threads
                                 .iter()
                                 .filter(|t| {
-                                    t.messages.iter().any(|m| m.is_pinned)
-                                        || t.presentation.pinned
-                                        || self.settings.pinned_threads.contains(&t.id)
-                                        || crate::chat::is_pinned_in_list(
-                                            &t.id,
-                                            t.is_group,
-                                            &self.settings.pinned_threads,
-                                        )
+                                    is_thread_pinned(t, &self.settings.pinned_threads)
+                                        && !self.is_thread_hidden(&t.id, t.presentation.hidden)
                                 })
                                 .count();
                             let unread_cnt = self
@@ -1476,19 +1472,21 @@ impl ZaloGuiApp {
                                 unread_cnt,
                                 self.unread_only,
                                 pinned_cnt,
+                                self.pinned_only,
                             );
                             if filter_row.clicked {
                                 self.unread_only = !self.unread_only;
                                 self.unread_filter_keep = None;
+                                if self.unread_only {
+                                    self.pinned_only = false;
+                                }
                             }
                             if filter_row.pinned_clicked {
-                                self.unread_only = false;
-                                self.search_query = if self.search_query.trim() == "is:pinned" {
-                                    String::new()
-                                } else {
-                                    "is:pinned".to_string()
-                                };
-                                self.in_chat_search_open = false;
+                                self.pinned_only = !self.pinned_only;
+                                if self.pinned_only {
+                                    self.unread_only = false;
+                                    self.unread_filter_keep = None;
+                                }
                             }
                             ui.add_space(4.0);
                             // Chat Folders (WaveA3): hàng tab thứ 2, scroll ngang.
@@ -1588,6 +1586,7 @@ impl ZaloGuiApp {
 
                 // The collapsed rail has no filter controls, so it always lists everything.
                 let unread_only = self.unread_only && !sidebar_is_rail;
+                let pinned_only = self.pinned_only && !sidebar_is_rail;
                 // Sidebar cache (#135): skip re-filter+sort every frame unless
                 // query/filter/threads/selected changed or 500ms passed.
                 let cache_key_fingerprint: u64 = {
@@ -1600,10 +1599,17 @@ impl ZaloGuiApp {
                         t.messages.len().hash(&mut h);
                     });
                     unread_only.hash(&mut h);
+                    pinned_only.hash(&mut h);
+                    self.settings.pinned_threads.hash(&mut h);
                     if unread_only {
                         self.unread_filter_keep.hash(&mut h);
                         for t in &self.threads {
                             self.thread_is_unread(&t.id).hash(&mut h);
+                        }
+                    }
+                    if pinned_only {
+                        for t in &self.threads {
+                            is_thread_pinned(t, &self.settings.pinned_threads).hash(&mut h);
                         }
                     }
                     if let Some(t) = self.threads.get(self.selected_thread_index) {
@@ -1660,23 +1666,25 @@ impl ZaloGuiApp {
                                 return false;
                             }
                             let is_unread = self.thread_is_unread(&t.id) || t.unread.has_badge();
+                            let is_pinned = is_thread_pinned(t, &self.settings.pinned_threads);
                             let pass_filter = passes_unread_filter(
                                 unread_only,
                                 is_unread,
                                 &t.id,
                                 self.unread_filter_keep.as_deref(),
-                            );
+                            ) && passes_pinned_filter(pinned_only, is_pinned);
                             // Chat Folders (WaveA3): folder active lọc thêm theo rule.
-                            // The unread view is a cross-folder inbox. Keeping the active
-                            // folder/type filters here made the global unread badge disagree
-                            // with the list and could hide the only unread conversation.
-                            let pass_folder = unread_only || self.thread_passes_active_folder(t);
+                            // The unread and pinned views are cross-folder filters. Keeping the
+                            // active folder/type filters here made the count disagree with the
+                            // list and could hide matching conversations.
+                            let bypass_scope = unread_only || pinned_only;
+                            let pass_folder = bypass_scope || self.thread_passes_active_folder(t);
                             let not_hidden = !thread_hidden || !query.is_empty();
                             // Like official Zalo: hide contacts that have never had any messages unless
                             // actively searching, explicitly enabled in settings, or currently selected.
                             let has_messages = !t.messages.is_empty()
                                 || !t.preview.trim().is_empty()
-                                || t.name.contains("Cloud của tôi")
+                                || is_pinned
                                 || self.settings.show_all_contacts
                                 || !query.is_empty()
                                 || is_unread
@@ -1684,7 +1692,7 @@ impl ZaloGuiApp {
 
                             pass_filter
                                 && passes_unread_scope(
-                                    unread_only,
+                                    bypass_scope,
                                     self.thread_filter.accepts(t.is_group),
                                     pass_folder,
                                 )
@@ -1700,22 +1708,8 @@ impl ZaloGuiApp {
                     filtered_indices.sort_by(|&a, &b| {
                         let ta = &self.threads[a];
                         let tb = &self.threads[b];
-                        let a_pinned = ta.name.contains("Cloud của tôi")
-                            || ta.presentation.pinned
-                            || self.settings.pinned_threads.contains(&ta.id)
-                            || crate::chat::is_pinned_in_list(
-                                &ta.id,
-                                ta.is_group,
-                                &self.settings.pinned_threads,
-                            );
-                        let b_pinned = tb.name.contains("Cloud của tôi")
-                            || tb.presentation.pinned
-                            || self.settings.pinned_threads.contains(&tb.id)
-                            || crate::chat::is_pinned_in_list(
-                                &tb.id,
-                                tb.is_group,
-                                &self.settings.pinned_threads,
-                            );
+                        let a_pinned = is_thread_pinned(ta, &self.settings.pinned_threads);
+                        let b_pinned = is_thread_pinned(tb, &self.settings.pinned_threads);
                         if a_pinned != b_pinned {
                             return b_pinned.cmp(&a_pinned);
                         }
@@ -2651,17 +2645,19 @@ impl ZaloGuiApp {
                             }
                         }
 
-                        if (!query.is_empty() || unread_only)
+                        if (!query.is_empty() || unread_only || pinned_only)
                             && filtered_indices.is_empty()
                             && msg_hits.is_empty()
                         {
                             ui.vertical_centered(|ui| {
                                 ui.add_space(32.0);
                                 ui.label(
-                                    RichText::new(if query.is_empty() {
-                                        "Không có tin nhắn chưa đọc."
-                                    } else {
+                                    RichText::new(if !query.is_empty() {
                                         "Không tìm thấy hội thoại hoặc tin nhắn phù hợp."
+                                    } else if pinned_only {
+                                        "Không có hội thoại đã ghim."
+                                    } else {
+                                        "Không có tin nhắn chưa đọc."
                                     })
                                     .size(12.5)
                                     .color(pal.text_muted),
@@ -11764,6 +11760,19 @@ fn passes_unread_filter(unread_only: bool, is_unread: bool, id: &str, keep: Opti
     !unread_only || is_unread || keep == Some(id)
 }
 
+/// Whether a conversation is pinned in the sidebar (including Cloud của tôi).
+fn is_thread_pinned(t: &Thread, pinned_threads: &[String]) -> bool {
+    t.name.contains("Cloud của tôi")
+        || t.presentation.pinned
+        || pinned_threads.contains(&t.id)
+        || crate::chat::is_pinned_in_list(&t.id, t.is_group, pinned_threads)
+}
+
+/// Pinned filter keeps only pinned conversations when active.
+fn passes_pinned_filter(pinned_only: bool, is_pinned: bool) -> bool {
+    !pinned_only || is_pinned
+}
+
 /// Unread mode deliberately bypasses secondary type and folder filters.
 fn passes_unread_scope(unread_only: bool, passes_type: bool, passes_folder: bool) -> bool {
     unread_only || (passes_type && passes_folder)
@@ -11778,13 +11787,14 @@ struct UnreadFilterRow {
     pinned: Option<Rect>,
 }
 
-/// Unread toggle and pinned-message search share one center line.
+/// Unread toggle and pinned-conversation toggle share one center line.
 fn unread_filter_row(
     ui: &mut egui::Ui,
     pal: &ThemePalette,
     unread: usize,
     active: bool,
     pinned: usize,
+    pinned_active: bool,
 ) -> UnreadFilterRow {
     let right = ui.max_rect().right();
     let row = ui.horizontal(|ui| {
@@ -11793,31 +11803,66 @@ fn unread_filter_row(
     let chip = row.response.rect;
     let mut pinned_rect = None;
     let mut pinned_clicked = false;
-    if pinned > 0 {
-        let text = ui.painter().layout_no_wrap(
-            format!("Đã ghim ({pinned})"),
-            FontId::proportional(12.0),
-            pal.text_muted,
-        );
-        let rect = egui::Align2::RIGHT_CENTER
-            .anchor_size(Pos2::new(right, chip.center().y), text.size());
-        if rect.left() >= chip.right() + 8.0 {
+    if pinned > 0 || pinned_active {
+        let label = if pinned > 0 {
+            format!("Đã ghim ({pinned})")
+        } else {
+            "Đã ghim".to_string()
+        };
+        let text_w = ui.fonts(|f| {
+            f.layout_no_wrap(label.clone(), FontId::proportional(12.0), pal.text_secondary)
+                .size()
+                .x
+        });
+        let avail = right - (chip.right() + 8.0);
+        if avail >= text_w {
+            let pad_x = ((avail - text_w) * 0.5).clamp(0.0, 10.0);
+            let rect = egui::Align2::RIGHT_CENTER.anchor_size(
+                Pos2::new(right, chip.center().y),
+                Vec2::new(text_w + pad_x * 2.0, chip.height()),
+            );
             let response = ui.interact(
-                rect.expand2(Vec2::new(5.0, 4.0)),
-                ui.id().with("pinned_messages_filter"),
+                rect,
+                ui.id().with("pinned_threads_filter"),
                 Sense::click(),
             );
-            let color = if response.clicked() {
+            let bg = if pinned_active {
+                pal.soft_tint(pal.primary)
+            } else if response.hovered() {
+                pal.bg_hover
+            } else {
+                pal.bg_input
+            };
+            ui.painter().rect_filled(rect, Rounding::same(12.0), bg);
+            if pinned_active {
+                ui.painter().rect_stroke(
+                    rect,
+                    Rounding::same(12.0),
+                    Stroke::new(1.0_f32, pal.soft_stroke(pal.primary)),
+                );
+            }
+            let color = if pinned_active {
                 pal.primary_hover
             } else if response.hovered() {
                 pal.text_primary
             } else {
-                pal.text_muted
+                pal.text_secondary
             };
-            ui.painter().galley(rect.min, text, color);
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                label,
+                FontId::proportional(12.0),
+                color,
+            );
+            let tooltip = if pinned_active {
+                "Đang lọc hội thoại đã ghim (bấm để tắt)"
+            } else {
+                "Lọc các hội thoại đã ghim"
+            };
             pinned_clicked = response
                 .on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_text("Lọc các tin nhắn đã ghim")
+                .on_hover_text(tooltip)
                 .clicked();
             pinned_rect = Some(rect);
         }
@@ -11839,13 +11884,22 @@ mod unread_filter_tests {
                         egui::CentralPanel::default().show(ctx, |ui| {
                             ui.set_max_width(width);
                             let bounds = ui.max_rect();
-                            let row = unread_filter_row(ui, &pal, unread, false, pinned);
+                            let row = unread_filter_row(ui, &pal, unread, false, pinned, false);
                             let label = row.pinned.expect("pinned total fits");
                             assert!((label.center().y - row.chip.center().y).abs() < 0.5);
                             assert!((label.right() - bounds.right()).abs() < 0.5);
                             assert!((row.chip.left() - bounds.left()).abs() < 0.5);
                             assert!(label.left() >= row.chip.right() + 8.0);
-                            assert!(unread_filter_row(ui, &pal, unread, true, 0).pinned.is_none());
+                            assert!(
+                                unread_filter_row(ui, &pal, unread, true, 0, false)
+                                    .pinned
+                                    .is_none()
+                            );
+                            assert!(
+                                unread_filter_row(ui, &pal, unread, false, 0, true)
+                                    .pinned
+                                    .is_some()
+                            );
                         });
                     });
                 }
@@ -11862,7 +11916,7 @@ mod unread_filter_tests {
         let mut frame = |events: Vec<egui::Event>, chip: &mut Rect| {
             let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let row = unread_filter_row(ui, &pal, 3, false, 1);
+                    let row = unread_filter_row(ui, &pal, 3, false, 1, false);
                     *chip = row.chip;
                     clicks += usize::from(row.clicked);
                 });
@@ -11892,7 +11946,7 @@ mod unread_filter_tests {
         let mut frame = |events: Vec<egui::Event>, pinned: &mut Rect| {
             let _ = ctx.run(egui::RawInput { events, ..Default::default() }, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let row = unread_filter_row(ui, &pal, 3, false, 1);
+                    let row = unread_filter_row(ui, &pal, 3, false, 1, false);
                     *pinned = row.pinned.expect("pinned filter fits");
                     clicks += usize::from(row.pinned_clicked);
                 });
@@ -11911,6 +11965,30 @@ mod unread_filter_tests {
         frame(vec![button(false)], &mut pinned);
         frame(vec![], &mut pinned);
         assert_eq!(clicks, 1);
+    }
+
+    #[test]
+    fn pinned_filter_includes_cloud_and_user_pinned_threads() {
+        let mut cloud = Thread::default();
+        cloud.id = "cloud-1".to_string();
+        cloud.name = "Cloud của tôi (Lưu trữ)".to_string();
+
+        let mut user_pinned = Thread::default();
+        user_pinned.id = "u-2".to_string();
+        user_pinned.name = "An".to_string();
+
+        let mut regular = Thread::default();
+        regular.id = "u-3".to_string();
+        regular.name = "Bình".to_string();
+
+        let pinned_list = vec!["u-2".to_string()];
+        assert!(is_thread_pinned(&cloud, &pinned_list));
+        assert!(is_thread_pinned(&user_pinned, &pinned_list));
+        assert!(!is_thread_pinned(&regular, &pinned_list));
+
+        assert!(passes_pinned_filter(false, false));
+        assert!(passes_pinned_filter(true, true));
+        assert!(!passes_pinned_filter(true, false));
     }
 
     #[test]

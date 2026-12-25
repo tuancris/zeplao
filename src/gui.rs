@@ -2066,6 +2066,7 @@ pub struct ZaloGuiApp {
     selected_thread_index: usize,
     thread_filter: ThreadFilter,
     unread_only: bool,
+    pinned_only: bool,
     unread_filter_keep: Option<String>,
     search_query: String,
     input_message: String,
@@ -2576,6 +2577,7 @@ impl ZaloGuiApp {
 
             selected_thread_index,            thread_filter: ThreadFilter::All,
             unread_only: false,
+            pinned_only: false,
             unread_filter_keep: None,
             search_query: String::new(),
             input_message: String::new(),
