@@ -931,6 +931,7 @@ pub enum GuiEvent {
     },
     TypingEventsReceived(Vec<crate::chat::TypingEvent>),
     SeenEventsReceived(Vec<crate::chat::SeenEvent>),
+    ReadPointsSynced(Vec<crate::unread::ReadPointUpdate>),
     SendFailed {
         thread_id: String,
         text: String,
@@ -4699,6 +4700,23 @@ impl ZaloGuiApp {
                                             }
                                         }
                                     }
+                                    if let Some(out_id) = latest_fresh_outgoing_server_id(
+                                        &existing.messages,
+                                        &old_ids,
+                                    ) {
+                                        existing.unread.advance_seen(&out_id);
+                                        existing.unread.marked_unread = false;
+                                        let tid_c = existing.id.clone();
+                                        let uin_c = self.user_uin.clone();
+                                        std::thread::spawn(move || {
+                                            let db = crate::store::db_path_for_account(&uin_c);
+                                            if let Ok(mut store) =
+                                                crate::store::MessageStore::open(&db)
+                                            {
+                                                let _ = store.set_thread_read(&tid_c, &out_id);
+                                            }
+                                        });
+                                    }
                                     if existing.unread.last_seen_id != prev_seen
                                         || (incoming_settings_fresh
                                             && existing.unread.marked_unread != prev_marked_unread)
@@ -4709,6 +4727,20 @@ impl ZaloGuiApp {
                                         );
                                         if !self.unread_counts.contains_key(&existing.id) {
                                             self.reaction_unread_counts.remove(&existing.id);
+                                        }
+                                        if existing.unread.last_seen_id != prev_seen {
+                                            if let Some(mid) = existing.unread.last_seen_id.clone() {
+                                                let tid_c = existing.id.clone();
+                                                let uin_c = self.user_uin.clone();
+                                                std::thread::spawn(move || {
+                                                    let db = crate::store::db_path_for_account(&uin_c);
+                                                    if let Ok(mut store) =
+                                                        crate::store::MessageStore::open(&db)
+                                                    {
+                                                        let _ = store.set_thread_read(&tid_c, &mid);
+                                                    }
+                                                });
+                                            }
                                         }
                                     }
                                 }
@@ -5766,16 +5798,60 @@ impl ZaloGuiApp {
                     ctx.request_repaint();
                 }
                 GuiEvent::SeenEventsReceived(evs) => {
+                    let mut persisted_reads: Vec<(String, String)> = Vec::new();
+                    let mut unread_changed = false;
                     for ev in evs {
-                        if let Some(t) = self.threads.iter_mut().find(|t| t.id == ev.thread_id) {
-                            for m in t.messages.iter_mut().filter(|m| m.is_outgoing) {
-                                if ev.seen_ts == 0 || m.ts <= ev.seen_ts * 1000 + 5000 {
-                                    m.delivery = crate::message_model::DeliveryState::Read;
-                                }
+                        if let Some((tid, mid_opt)) = apply_seen_event_to_threads(
+                            &mut self.threads,
+                            &mut self.unread_counts,
+                            &mut self.reaction_unread_counts,
+                            &self.user_uin,
+                            &ev,
+                        ) {
+                            unread_changed = true;
+                            if let Some(mid) = mid_opt {
+                                persisted_reads.push((tid, mid));
                             }
                         }
                     }
+                    if unread_changed {
+                        self.thread_list_cache = None;
+                    }
+                    if !persisted_reads.is_empty() && !self.user_uin.is_empty() {
+                        let uin_c = self.user_uin.clone();
+                        std::thread::spawn(move || {
+                            let db = crate::store::db_path_for_account(&uin_c);
+                            if let Ok(mut store) = crate::store::MessageStore::open(&db) {
+                                for (tid, mid) in persisted_reads {
+                                    let _ = store.set_thread_read(&tid, &mid);
+                                }
+                            }
+                        });
+                    }
                     ctx.request_repaint();
+                }
+                GuiEvent::ReadPointsSynced(pts) => {
+                    let persisted = apply_read_point_updates_to_state(
+                        &mut self.threads,
+                        &mut self.unread_counts,
+                        &mut self.reaction_unread_counts,
+                        &pts,
+                    );
+                    if !persisted.is_empty() {
+                        self.thread_list_cache = None;
+                        if !self.user_uin.is_empty() {
+                            let uin_c = self.user_uin.clone();
+                            std::thread::spawn(move || {
+                                let db = crate::store::db_path_for_account(&uin_c);
+                                if let Ok(mut store) = crate::store::MessageStore::open(&db) {
+                                    for (tid, mid) in persisted {
+                                        let _ = store.set_thread_read(&tid, &mid);
+                                    }
+                                }
+                            });
+                        }
+                        ctx.request_repaint();
+                    }
                 }
                 GuiEvent::ClipboardPhoto(key, pixels) => {
                     if self.pending_copy.as_ref().is_some_and(|p| p.0 == key) {
@@ -9271,6 +9347,147 @@ fn reconcile_thread_unread_count(counts: &mut HashMap<String, usize>, thread: &T
     }
 }
 
+fn latest_fresh_outgoing_server_id(
+    messages: &[ChatMessage],
+    old_ids: &HashSet<String>,
+) -> Option<String> {
+    messages
+        .iter()
+        .filter(|m| {
+            m.is_outgoing
+                && !m.id.is_empty()
+                && !old_ids.contains(&m.id)
+                && crate::unread::compare_ids(&m.id, "0") == Some(std::cmp::Ordering::Greater)
+        })
+        .max_by(|a, b| {
+            crate::unread::compare_ids(&a.id, &b.id).unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|m| m.id.clone())
+}
+
+fn apply_read_point_updates_to_state(
+    threads: &mut [Thread],
+    unread_counts: &mut HashMap<String, usize>,
+    reaction_unread_counts: &mut HashMap<String, usize>,
+    updates: &[crate::unread::ReadPointUpdate],
+) -> Vec<(String, String)> {
+    let mut persisted = Vec::new();
+    for update in updates {
+        let Some(idx) = crate::unread::apply_read_point_update(threads, update) else {
+            continue;
+        };
+        let thread = &threads[idx];
+        reconcile_thread_unread_count(unread_counts, thread);
+        if !unread_counts.contains_key(&thread.id) {
+            reaction_unread_counts.remove(&thread.id);
+        }
+        if let Some(mid) = thread.unread.last_seen_id.clone() {
+            persisted.push((thread.id.clone(), mid));
+        }
+    }
+    persisted
+}
+
+/// Apply a real-time `SeenEvent`. When `ev.uid == self_uin`, the user read the chat on another
+/// device (e.g. phone), so advance the local read-point and clear unread counts. Otherwise mark
+/// outgoing messages as read by the recipient.
+fn apply_seen_event_to_threads(
+    threads: &mut [Thread],
+    unread_counts: &mut HashMap<String, usize>,
+    reaction_unread_counts: &mut HashMap<String, usize>,
+    self_uin: &str,
+    ev: &crate::chat::SeenEvent,
+) -> Option<(String, Option<String>)> {
+    let is_self_read = !self_uin.is_empty() && ev.uid == self_uin;
+    if is_self_read {
+        let target_id = if ev.is_group {
+            ev.thread_id.as_str()
+        } else {
+            ev.to_id.as_deref().unwrap_or(ev.thread_id.as_str())
+        };
+        let idx = threads.iter().position(|t| {
+            t.id == target_id
+                || (ev.is_group
+                    && t.is_group
+                    && t.id.trim_start_matches(['g', 'G'])
+                        == target_id.trim_start_matches(['g', 'G']))
+        })?;
+        let thread = &mut threads[idx];
+        if let Some(ref mid) = ev.msg_id {
+            thread.unread.advance_seen(mid);
+            let latest_id = thread
+                .messages
+                .iter()
+                .filter(|m| {
+                    crate::unread::compare_ids(&m.id, "0") == Some(std::cmp::Ordering::Greater)
+                })
+                .max_by(|a, b| {
+                    crate::unread::compare_ids(&a.id, &b.id).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|m| m.id.as_str());
+            if latest_id.is_none_or(|latest| {
+                crate::unread::compare_ids(mid, latest).is_some_and(|ord| !ord.is_lt())
+            }) {
+                thread.unread.marked_unread = false;
+            }
+        } else if ev.seen_ts > 0 {
+            let cutoff_ms = if ev.seen_ts < 10_000_000_000 {
+                ev.seen_ts * 1000 + 5000
+            } else {
+                ev.seen_ts + 5000
+            };
+            if let Some(last_seen) = thread
+                .messages
+                .iter()
+                .filter(|m| {
+                    (m.ts == 0 || m.ts <= cutoff_ms)
+                        && crate::unread::compare_ids(&m.id, "0")
+                            == Some(std::cmp::Ordering::Greater)
+                })
+                .max_by(|a, b| {
+                    crate::unread::compare_ids(&a.id, &b.id).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|m| m.id.clone())
+            {
+                thread.unread.advance_seen(&last_seen);
+            }
+            let max_ts = thread.messages.iter().map(|m| m.ts).max().unwrap_or(0);
+            if max_ts <= cutoff_ms {
+                thread.unread.marked_unread = false;
+            }
+        } else {
+            let _ = advance_thread_read_point(thread);
+        }
+        reconcile_thread_unread_count(unread_counts, thread);
+        if !unread_counts.contains_key(&thread.id) {
+            reaction_unread_counts.remove(&thread.id);
+        }
+        return Some((thread.id.clone(), thread.unread.last_seen_id.clone()));
+    }
+
+    if let Some(t) = threads.iter_mut().find(|t| {
+        t.id == ev.thread_id
+            || (ev.is_group
+                && t.is_group
+                && t.id.trim_start_matches(['g', 'G'])
+                    == ev.thread_id.trim_start_matches(['g', 'G']))
+    }) {
+        let cutoff_ms = if ev.seen_ts > 0 && ev.seen_ts < 10_000_000_000 {
+            ev.seen_ts * 1000 + 5000
+        } else if ev.seen_ts > 0 {
+            ev.seen_ts + 5000
+        } else {
+            0
+        };
+        for m in t.messages.iter_mut().filter(|m| m.is_outgoing) {
+            if cutoff_ms == 0 || m.ts <= cutoff_ms {
+                m.delivery = crate::message_model::DeliveryState::Read;
+            }
+        }
+    }
+    None
+}
+
 fn visible_unread_total_for_threads(
     threads: &[Thread],
     unread_counts: &HashMap<String, usize>,
@@ -9440,6 +9657,157 @@ mod unread_count_tests {
         assert_eq!(
             normalize_friend_request_message(&long).chars().count(),
             MAX_FRIEND_REQUEST_MESSAGE_CHARS
+        );
+    }
+
+    #[test]
+    fn read_points_synced_clears_unread_and_reaction_counts_when_read_on_phone() {
+        let mut threads = vec![Thread {
+            id: "peer-1".into(),
+            messages: vec![
+                ChatMessage {
+                    id: "8646000010".into(),
+                    is_outgoing: false,
+                    ..Default::default()
+                },
+                ChatMessage {
+                    id: "8646000020".into(),
+                    is_outgoing: false,
+                    ..Default::default()
+                },
+            ],
+            unread: crate::unread::UnreadState {
+                last_seen_id: Some("8646000005".into()),
+                marked_unread: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let mut unread_counts = HashMap::from([("peer-1".to_owned(), 2)]);
+        let mut reaction_unread = HashMap::from([("peer-1".to_owned(), 1)]);
+        let updates = vec![crate::unread::ReadPointUpdate {
+            thread_id: "peer-1".into(),
+            is_group: false,
+            last_msg_id: "8646000020".into(),
+        }];
+
+        let persisted = apply_read_point_updates_to_state(
+            &mut threads,
+            &mut unread_counts,
+            &mut reaction_unread,
+            &updates,
+        );
+
+        assert_eq!(
+            persisted,
+            vec![("peer-1".to_owned(), "8646000020".to_owned())]
+        );
+        assert!(unread_counts.is_empty());
+        assert!(reaction_unread.is_empty());
+        assert!(!threads[0].unread.marked_unread);
+    }
+
+    #[test]
+    fn self_seen_event_from_phone_clears_unread_for_direct_and_group_chats() {
+        let mut threads = vec![
+            Thread {
+                id: "peer-9".into(),
+                messages: vec![ChatMessage {
+                    id: "8646000500".into(),
+                    is_outgoing: false,
+                    ts: 1_798_000_000_000,
+                    ..Default::default()
+                }],
+                unread: crate::unread::UnreadState {
+                    last_seen_id: Some("8646000100".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            Thread {
+                id: "g777".into(),
+                is_group: true,
+                messages: vec![ChatMessage {
+                    id: "8646000900".into(),
+                    is_outgoing: false,
+                    ts: 1_798_000_000_000,
+                    ..Default::default()
+                }],
+                unread: crate::unread::UnreadState {
+                    last_seen_id: Some("8646000100".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ];
+        let mut unread_counts = HashMap::from([
+            ("peer-9".to_owned(), 1),
+            ("g777".to_owned(), 3),
+        ]);
+        let mut react_counts = HashMap::from([("peer-9".to_owned(), 1)]);
+
+        let dm_ev = crate::chat::SeenEvent {
+            thread_id: "my-uin".into(),
+            uid: "my-uin".into(),
+            to_id: Some("peer-9".into()),
+            msg_id: Some("8646000500".into()),
+            is_group: false,
+            seen_ts: 1_798_000_000,
+        };
+        let grp_ev = crate::chat::SeenEvent {
+            thread_id: "g777".into(),
+            uid: "my-uin".into(),
+            to_id: None,
+            msg_id: None,
+            is_group: true,
+            seen_ts: 1_798_000_001,
+        };
+
+        assert!(apply_seen_event_to_threads(
+            &mut threads,
+            &mut unread_counts,
+            &mut react_counts,
+            "my-uin",
+            &dm_ev
+        )
+        .is_some());
+        assert!(apply_seen_event_to_threads(
+            &mut threads,
+            &mut unread_counts,
+            &mut react_counts,
+            "my-uin",
+            &grp_ev
+        )
+        .is_some());
+
+        assert!(unread_counts.is_empty());
+        assert!(react_counts.is_empty());
+    }
+
+    #[test]
+    fn fresh_outgoing_message_from_phone_detects_highest_server_id() {
+        let old_ids = HashSet::from(["8646000010".to_owned()]);
+        let msgs = vec![
+            ChatMessage {
+                id: "8646000010".into(),
+                is_outgoing: false,
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "8646000015".into(),
+                is_outgoing: true,
+                ..Default::default()
+            },
+            ChatMessage {
+                id: "local_123".into(),
+                is_outgoing: true,
+                ..Default::default()
+            },
+        ];
+
+        assert_eq!(
+            latest_fresh_outgoing_server_id(&msgs, &old_ids).as_deref(),
+            Some("8646000015")
         );
     }
 }

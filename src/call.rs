@@ -1027,6 +1027,7 @@ pub async fn poll_control_events(
     Vec<crate::chat::TypingEvent>,
     Vec<crate::chat::SeenEvent>,
     Vec<crate::chat::MobileSyncControlEvent>,
+    Vec<crate::unread::ReadPointUpdate>,
 )> {
     if s.login.is_none() {
         bail!("chưa đăng nhập");
@@ -1054,6 +1055,7 @@ pub async fn poll_control_events(
     crate::chat::dispatch_file_done_controls(data_node);
     let mute_events = crate::chat::extract_mute_controls(data_node, ts);
     let (typing_events, seen_events) = crate::chat::extract_typing_and_seen_controls(data_node);
+    let read_points = crate::unread::extract_read_points(data_node);
     if is_initial_cursor {
         // First poll with cursor "1" syncs `lastActionId`, but preserve any fresh (< 45s) incoming
         // `request` / `group_request` invite so a call ringing right as the app opens is not dropped.
@@ -1087,6 +1089,7 @@ pub async fn poll_control_events(
             typing_events,
             seen_events,
             Vec::new(),
+            read_points,
         ));
     }
     let sync_events = crate::chat::extract_mobile_sync_controls(data_node);
@@ -1102,12 +1105,19 @@ pub async fn poll_control_events(
             ),
         );
     }
-    Ok((events, mute_events, typing_events, seen_events, sync_events))
+    Ok((
+        events,
+        mute_events,
+        typing_events,
+        seen_events,
+        sync_events,
+        read_points,
+    ))
 }
 
 /// Poll `lp_control` (`getControllFromPolling`, cmd `99101`) once and return any incoming VoIP control events.
 pub async fn poll_voip_controls(s: &Session, state: &mut CtrlPollState) -> Result<Vec<Value>> {
-    let (voip, _, _, _, _) = poll_control_events(s, state).await?;
+    let (voip, _, _, _, _, _) = poll_control_events(s, state).await?;
     Ok(voip)
 }
 
@@ -3745,6 +3755,9 @@ impl CallBridge {
                                     )).unwrap_or_else(|| "None".into())
                                 );
                                 if guard.is_none() {
+                                    if ev_call_id != 0 && dismissed_by_peer.contains(&ev_call_id) {
+                                        continue;
+                                    }
                                     let self_uin = s_snap
                                         .login
                                         .as_ref()
@@ -3778,11 +3791,20 @@ impl CallBridge {
                                             .and_then(Value::as_str)
                                             .unwrap_or("")
                                             .is_empty();
-                                    if ev_call_id != 0
-                                        && is_from_peer
-                                        && (status == 5
-                                            || (matches!(status, 0 | 3) && has_invite_media))
-                                    {
+                                    if status == 0 && ev_call_id != 0 {
+                                        if dismissed_by_peer.len() > 256 {
+                                            dismissed_by_peer.clear();
+                                        }
+                                        dismissed_by_peer.insert(ev_call_id);
+                                        continue;
+                                    }
+                                    if should_synthesize_request_from_answer(
+                                        ev_call_id,
+                                        status,
+                                        is_from_peer,
+                                        has_invite_media,
+                                        dismissed_by_peer.contains(&ev_call_id),
+                                    ) {
                                         drop(guard);
                                         let mut synth = voip_ctrl.clone();
                                         if let Some(obj) = synth.as_object_mut() {
@@ -4302,7 +4324,41 @@ impl CallBridge {
                                     egui_ctx.request_repaint();
                                 }
                             }
+                            "answer_ack" | "group_answer_ack" => {
+                                if ev_call_id != 0 {
+                                    if dismissed_by_peer.len() > 256 {
+                                        dismissed_by_peer.clear();
+                                    }
+                                    dismissed_by_peer.insert(ev_call_id);
+                                }
+                                let mut guard = active_call.lock().await;
+                                if let Some(st_check) = guard.as_ref() {
+                                    let same_call =
+                                        ev_call_id == 0 || ev_call_id == st_check.call_id;
+                                    if same_call && !st_check.is_caller && !st_check.is_connected {
+                                        let is_group = st_check.is_group;
+                                        let _taken = guard.take();
+                                        let _ =
+                                            gui_tx.send(GuiEvent::CallStateChanged("free".into()));
+                                        let msg = if is_group {
+                                            "Cuộc gọi nhóm đã được trả lời trên thiết bị khác"
+                                        } else {
+                                            "Cuộc gọi đã được trả lời trên thiết bị khác"
+                                        };
+                                        let _ = gui_tx.send(GuiEvent::StatusUpdate(msg.into()));
+                                        egui_ctx.request_repaint();
+                                    }
+                                }
+                            }
                             "end_call" | "cancel" | "group_end_call" | "group_cancel" => {
+                                let was_dismissed =
+                                    ev_call_id != 0 && dismissed_by_peer.contains(&ev_call_id);
+                                if ev_call_id != 0 {
+                                    if dismissed_by_peer.len() > 256 {
+                                        dismissed_by_peer.clear();
+                                    }
+                                    dismissed_by_peer.insert(ev_call_id);
+                                }
                                 let mut guard = active_call.lock().await;
                                 let Some(ref st_check) = *guard else {
                                     continue;
@@ -4366,42 +4422,48 @@ impl CallBridge {
                                         }
                                     }
                                 }
+                                let mut handled_on_other_device = false;
                                 if let Some(st) = guard.take() {
                                     let duration_sec = if st.is_connected {
                                         st.started_at.elapsed().as_secs()
                                     } else {
                                         0
                                     };
-                                    let label = match (st.is_caller, st.is_connected, st.is_video) {
-                                        (true, _, true) => {
-                                            format!("📹 Cuộc gọi video đi ({duration_sec}s)")
-                                        }
-                                        (true, _, false) => {
-                                            format!("📞 Cuộc gọi đi ({duration_sec}s)")
-                                        }
-                                        (false, true, true) => {
-                                            format!("📹 Cuộc gọi video đến ({duration_sec}s)")
-                                        }
-                                        (false, true, false) => {
-                                            format!("📞 Cuộc gọi đến ({duration_sec}s)")
-                                        }
-                                        (false, false, true) => "📹 Cuộc gọi video nhỡ".to_string(),
-                                        (false, false, false) => "📞 Cuộc gọi nhỡ".to_string(),
-                                    };
-                                    let _ = gui_tx.send(GuiEvent::MessageSent {
-                                        client_message_id: String::new(),
-                                        thread_id: st.thread_id.clone(),
-                                        text: label,
-                                        msg_id: format!("call_{}", crate::login::unix_now()),
-                                    });
+                                    let answered_elsewhere = was_dismissed
+                                        || (st.call_id != ev_call_id
+                                            && dismissed_by_peer.contains(&st.call_id));
+                                    if let Some(label) = local_call_end_label(
+                                        act,
+                                        st.is_caller,
+                                        st.is_connected,
+                                        st.is_video,
+                                        duration_sec,
+                                        answered_elsewhere,
+                                    ) {
+                                        let _ = gui_tx.send(GuiEvent::MessageSent {
+                                            client_message_id: String::new(),
+                                            thread_id: st.thread_id.clone(),
+                                            text: label,
+                                            msg_id: format!("call_{}", crate::login::unix_now()),
+                                        });
+                                    } else {
+                                        handled_on_other_device = true;
+                                    }
                                 }
                                 let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
                                 let _ = gui_tx.send(GuiEvent::StatusUpdate(
-                                    "Cuộc gọi đã kết thúc từ phía đối phương".into(),
+                                    if handled_on_other_device {
+                                        "Cuộc gọi đã kết thúc trên thiết bị khác".into()
+                                    } else {
+                                        "Cuộc gọi đã kết thúc từ phía đối phương".into()
+                                    },
                                 ));
                                 egui_ctx.request_repaint();
                             }
                             "request" | "group_request" => {
+                                if ev_call_id != 0 && dismissed_by_peer.contains(&ev_call_id) {
+                                    continue;
+                                }
                                 // Skip if already handling this call with a full extendData
                                 let mut is_upgrade = false;
                                 {
@@ -4736,5 +4798,94 @@ impl CallBridge {
     /// Hang up or cancel the current active call in pure Rust (`405` cancel or `409` endcall).
     pub fn end_call(&self) {
         let _ = self.cmd_tx.send(CallEngineCmd::EndCall);
+    }
+}
+
+fn should_synthesize_request_from_answer(
+    ev_call_id: i64,
+    status: i64,
+    is_from_peer: bool,
+    has_invite_media: bool,
+    already_dismissed: bool,
+) -> bool {
+    ev_call_id != 0
+        && !already_dismissed
+        && is_from_peer
+        && (status == 5 || (status == 3 && has_invite_media))
+}
+
+fn local_call_end_label(
+    act: &str,
+    is_caller: bool,
+    is_connected: bool,
+    is_video: bool,
+    duration_sec: u64,
+    answered_elsewhere: bool,
+) -> Option<String> {
+    if !is_caller && !is_connected {
+        if answered_elsewhere || matches!(act, "end_call" | "group_end_call") {
+            return None;
+        }
+        return Some(if is_video {
+            "📹 Cuộc gọi video nhỡ".to_string()
+        } else {
+            "📞 Cuộc gọi nhỡ".to_string()
+        });
+    }
+    Some(match (is_caller, is_connected, is_video) {
+        (true, _, true) => format!("📹 Cuộc gọi video đi ({duration_sec}s)"),
+        (true, _, false) => format!("📞 Cuộc gọi đi ({duration_sec}s)"),
+        (false, true, true) => format!("📹 Cuộc gọi video đến ({duration_sec}s)"),
+        (false, true, false) => format!("📞 Cuộc gọi đến ({duration_sec}s)"),
+        _ => unreachable!(),
+    })
+}
+
+#[cfg(test)]
+mod multi_device_call_tests {
+    use super::*;
+
+    #[test]
+    fn answer_status_zero_never_synthesizes_new_incoming_ring() {
+        assert!(!should_synthesize_request_from_answer(
+            764675597, 0, true, true, false
+        ));
+        assert!(!should_synthesize_request_from_answer(
+            764675597, 5, true, true, true
+        ));
+        assert!(should_synthesize_request_from_answer(
+            764675597, 5, true, false, false
+        ));
+        assert!(should_synthesize_request_from_answer(
+            764675597, 3, true, true, false
+        ));
+    }
+
+    #[test]
+    fn end_call_or_answered_elsewhere_never_emits_missed_call_bubble() {
+        assert_eq!(
+            local_call_end_label("end_call", false, false, false, 0, false),
+            None
+        );
+        assert_eq!(
+            local_call_end_label("group_end_call", false, false, true, 0, false),
+            None
+        );
+        assert_eq!(
+            local_call_end_label("cancel", false, false, false, 0, true),
+            None
+        );
+        assert_eq!(
+            local_call_end_label("cancel", false, false, false, 0, false).as_deref(),
+            Some("📞 Cuộc gọi nhỡ")
+        );
+        assert_eq!(
+            local_call_end_label("cancel", false, false, true, 0, false).as_deref(),
+            Some("📹 Cuộc gọi video nhỡ")
+        );
+        assert_eq!(
+            local_call_end_label("end_call", false, true, true, 42, false).as_deref(),
+            Some("📹 Cuộc gọi video đến (42s)")
+        );
     }
 }

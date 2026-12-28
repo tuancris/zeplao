@@ -3077,8 +3077,10 @@ pub(crate) fn format_sync_v2_call_text(
         None
     };
 
-    let is_video = param_u64(&["calltype", "callType"]) == Some(1)
-        || description.is_some_and(|d| d.to_lowercase().contains("video"))
+    let is_video = matches!(
+        param_u64(&["calltype", "callType", "call_type"]),
+        Some(1 | 3 | 6)
+    ) || description.is_some_and(|d| d.to_lowercase().contains("video"))
         || content.to_lowercase().contains("video");
 
     let is_caller = params

@@ -185,40 +185,147 @@ fn string(value: &Value, key: &str) -> Option<String> {
     })
 }
 
+/// A cross-device read-point update from Zalo (`clearUnreads` / `clearUnreadInfo` / control events).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadPointUpdate {
+    pub thread_id: String,
+    pub is_group: bool,
+    pub last_msg_id: String,
+}
+
+fn push_read_point_entry(entry: &Value, out: &mut Vec<ReadPointUpdate>) {
+    if entry.get("type").and_then(Value::as_i64) == Some(2) && entry.get("sct").is_some() {
+        return;
+    }
+    let grid = string(entry, "grid").or_else(|| string(entry, "groupId"));
+    let group = grid.is_some()
+        || entry
+            .get("isGroup")
+            .is_some_and(|v| v.as_bool() == Some(true) || v.as_i64() == Some(1))
+        || entry.get("type").and_then(Value::as_i64) == Some(1);
+    let raw_id = grid
+        .or_else(|| string(entry, "idTo"))
+        .or_else(|| string(entry, "toid"))
+        .or_else(|| string(entry, "toId"))
+        .or_else(|| string(entry, "threadId"))
+        .or_else(|| string(entry, "userId"));
+    let point = string(entry, "lastMsgId")
+        .or_else(|| string(entry, "realMsgId"))
+        .or_else(|| string(entry, "globalMsgId"))
+        .or_else(|| string(entry, "msgId"));
+    let (Some(id), Some(point)) = (raw_id, point) else {
+        return;
+    };
+    if numeric_id(&point).is_none_or(|id| id == "0") || id.is_empty() || id == "0" {
+        return;
+    }
+    let thread_id = if group {
+        format!("g{}", id.trim_start_matches(['g', 'G']))
+    } else {
+        id
+    };
+    out.push(ReadPointUpdate {
+        thread_id,
+        is_group: group,
+        last_msg_id: point,
+    });
+}
+
+/// Extract all cross-device read-point updates (`clearUnreads` / `clearUnreadInfo` / controls)
+/// from a WebSocket frame or HTTP polling response.
+pub fn extract_read_points(data: &Value) -> Vec<ReadPointUpdate> {
+    let mut out = Vec::new();
+    let mut roots: Vec<&Value> = vec![data];
+    if let Some(inner) = data.get("data").filter(|v| v.is_object()) {
+        roots.push(inner);
+    }
+    for root in roots {
+        for entries in [
+            root.get("clearUnreads").and_then(Value::as_array),
+            root.get("clearUnreadInfo").and_then(Value::as_array),
+            root.get("statusMap")
+                .and_then(|v| v.get("clearUnreads"))
+                .and_then(Value::as_array),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for entry in entries {
+                push_read_point_entry(entry, &mut out);
+            }
+        }
+        if let Some(controls) = root.get("controls").and_then(Value::as_array) {
+            for item in controls {
+                let c = item.get("content").unwrap_or(item);
+                let act_type = c.get("act_type").and_then(Value::as_str).unwrap_or_default();
+                let act = c.get("act").and_then(Value::as_str).unwrap_or_default();
+                let is_clear = matches!(
+                    act_type,
+                    "clear_unread" | "clearUnread" | "clear_unreads" | "clear_unread_msg"
+                ) || matches!(
+                    act,
+                    "clear_unread" | "clearUnread" | "clear_unreads" | "clear_unread_msg"
+                );
+                if !is_clear {
+                    continue;
+                }
+                let raw_data = c.get("data").unwrap_or(c);
+                let parsed: Value;
+                let d = if let Some(s) = raw_data.as_str() {
+                    if let Ok(v) = serde_json::from_str::<Value>(s) {
+                        parsed = v;
+                        &parsed
+                    } else {
+                        continue;
+                    }
+                } else {
+                    raw_data
+                };
+                if let Some(arr) = d.as_array() {
+                    for entry in arr {
+                        push_read_point_entry(entry, &mut out);
+                    }
+                } else {
+                    push_read_point_entry(d, &mut out);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Apply one cross-device read-point update to the matching thread, returning its index if found.
+pub fn apply_read_point_update(threads: &mut [Thread], update: &ReadPointUpdate) -> Option<usize> {
+    let idx = threads.iter().position(|t| {
+        t.id == update.thread_id
+            || (update.is_group
+                && t.is_group
+                && t.id.trim_start_matches(['g', 'G'])
+                    == update.thread_id.trim_start_matches(['g', 'G']))
+    })?;
+    let thread = &mut threads[idx];
+    thread.unread.advance_seen(&update.last_msg_id);
+    // If the phone's read-point is at or past the newest message we know of, also clear any
+    // local manual-unread flag so the thread no longer shows a stale badge.
+    let latest_msg_id = thread
+        .messages
+        .iter()
+        .filter(|m| numeric_id(&m.id).is_some())
+        .max_by(|a, b| compare_ids(&a.id, &b.id).unwrap())
+        .map(|m| m.id.as_str());
+    if latest_msg_id.is_none_or(|latest| {
+        compare_ids(&update.last_msg_id, latest).is_some_and(|ord| !ord.is_lt())
+    }) {
+        thread.unread.marked_unread = false;
+    }
+    thread.unread.fresh = true;
+    Some(idx)
+}
+
 /// Original desktop consumer ignores subchat cursors (`type=2`, `sct=1/2/3`).
 pub fn merge_read_points(threads: &mut [Thread], data: &Value) {
-    let entries = data
-        .get("clearUnreads")
-        .or_else(|| data.get("clearUnreadInfo"))
-        .or_else(|| data.get("statusMap").and_then(|v| v.get("clearUnreads")))
-        .and_then(Value::as_array);
-    for entry in entries.into_iter().flatten() {
-        if entry.get("type").and_then(Value::as_i64) == Some(2) && entry.get("sct").is_some() {
-            continue;
-        }
-        let (Some(id), Some(point)) = (string(entry, "idTo"), string(entry, "lastMsgId")) else {
-            continue;
-        };
-        if numeric_id(&point).is_none_or(|id| id == "0") || id.is_empty() || id == "0" {
-            continue;
-        }
-        let group = entry
-            .get("isGroup")
-            .is_some_and(|v| v.as_bool() == Some(true) || v.as_i64() == Some(1));
-        let tid = if group {
-            format!("g{}", id.trim_start_matches('g'))
-        } else {
-            id
-        };
-        if let Some(thread) = threads.iter_mut().find(|t| {
-            t.id == tid
-                || (group
-                    && t.is_group
-                    && t.id.trim_start_matches('g') == tid.trim_start_matches('g'))
-        }) {
-            thread.unread.advance_seen(&point);
-            thread.unread.fresh = true;
-        }
+    for update in extract_read_points(data) {
+        let _ = apply_read_point_update(threads, &update);
     }
 }
 
@@ -863,5 +970,83 @@ pub fn classify_message_mention(message: &ChatMessage, account: &str) -> Mention
         MentionDetection::Unknown
     } else {
         MentionDetection::NoMention
+    }
+}
+
+#[cfg(test)]
+mod read_point_sync_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extract_read_points_reads_top_level_and_clear_unread_controls() {
+        let payload = json!({
+            "clearUnreads": [
+                {"idTo": "1001", "lastMsgId": "8646000100", "isGroup": 0},
+                {"idTo": "2002", "lastMsgId": "8646000200", "isGroup": 1},
+                {"idTo": "9999", "lastMsgId": "8646000300", "type": 2, "sct": 1}
+            ],
+            "controls": [
+                {
+                    "content": {
+                        "act_type": "clear_unread",
+                        "data": "{\"idTo\":\"3003\",\"lastMsgId\":\"8646000400\",\"isGroup\":false}"
+                    }
+                }
+            ]
+        });
+
+        let pts = extract_read_points(&payload);
+        assert_eq!(
+            pts,
+            vec![
+                ReadPointUpdate {
+                    thread_id: "1001".into(),
+                    is_group: false,
+                    last_msg_id: "8646000100".into(),
+                },
+                ReadPointUpdate {
+                    thread_id: "g2002".into(),
+                    is_group: true,
+                    last_msg_id: "8646000200".into(),
+                },
+                ReadPointUpdate {
+                    thread_id: "3003".into(),
+                    is_group: false,
+                    last_msg_id: "8646000400".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn apply_read_point_update_clears_marked_unread_when_caught_up() {
+        let mut threads = vec![Thread {
+            id: "1001".into(),
+            messages: vec![ChatMessage {
+                id: "8646000100".into(),
+                is_outgoing: false,
+                ..Default::default()
+            }],
+            unread: UnreadState {
+                last_seen_id: Some("8646000050".into()),
+                marked_unread: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        }];
+        let update = ReadPointUpdate {
+            thread_id: "1001".into(),
+            is_group: false,
+            last_msg_id: "8646000100".into(),
+        };
+
+        assert_eq!(apply_read_point_update(&mut threads, &update), Some(0));
+        assert_eq!(
+            threads[0].unread.last_seen_id.as_deref(),
+            Some("8646000100")
+        );
+        assert!(!threads[0].unread.marked_unread);
+        assert!(!threads[0].unread.has_badge());
     }
 }

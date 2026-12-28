@@ -149,7 +149,7 @@ pub(super) fn extract_call_card_view(msg: &ChatMessage) -> Option<CallCardView> 
                 || raw.is_empty()
                 || raw == "Bạn đã hủy"
                 || raw == "Bạn bị nhỡ"
-                || (!msg.is_outgoing && raw == "Cuộc gọi")
+                || lower.contains("nhỡ")
         }
     };
 
@@ -7548,4 +7548,55 @@ fn hover_names_match_reaction_and_preserve_unknown_counts() {
     let resolve = |id: &str| if id == "42" { "Đạt".to_owned() } else { "Bạn".to_owned() };
     assert_eq!(reaction_names(&rows, "🤣", 4, &resolve), "Đạt ×2, Bạn, Chưa rõ người thả (1)");
     assert_eq!(reaction_names(&rows, "❤", 1, &resolve), "Chưa rõ người thả (1)");
+}
+
+#[test]
+fn call_card_distinguishes_answered_phone_calls_from_missed_calls() {
+    let answered_voice = ChatMessage {
+        text: "📞 Cuộc gọi thoại đến (122s)".into(),
+        is_outgoing: false,
+        ..Default::default()
+    };
+    let card = extract_call_card_view(&answered_voice).expect("answered voice call card");
+    assert!(!card.is_missed_or_failed);
+    assert_eq!(card.title, "Cuộc gọi thoại đến");
+    assert!(card.status_badge.contains("2 phút 2 giây"));
+
+    let answered_video = ChatMessage {
+        text: "📹 Cuộc gọi video đến (45s)".into(),
+        is_outgoing: false,
+        ..Default::default()
+    };
+    let vcard = extract_call_card_view(&answered_video).expect("answered video call card");
+    assert!(vcard.is_video);
+    assert!(!vcard.is_missed_or_failed);
+    assert_eq!(vcard.title, "Cuộc gọi video đến");
+
+    // Legacy incoming bare "Cuộc gọi" rows without duration must not falsely display as missed.
+    let bare_legacy = ChatMessage {
+        text: "Cuộc gọi".into(),
+        is_outgoing: false,
+        ..Default::default()
+    };
+    let bare_card = extract_call_card_view(&bare_legacy).expect("bare call card");
+    assert!(!bare_card.is_missed_or_failed);
+    assert_eq!(bare_card.title, "Cuộc gọi thoại đến");
+
+    // Actual missed calls still display in missed state.
+    let missed = ChatMessage {
+        text: "📞 Cuộc gọi thoại đến (0s) — Bạn bị nhỡ".into(),
+        is_outgoing: false,
+        ..Default::default()
+    };
+    let mcard = extract_call_card_view(&missed).expect("missed call card");
+    assert!(mcard.is_missed_or_failed);
+    assert_eq!(mcard.title, "Bạn bị nhỡ");
+
+    let missed_local = ChatMessage {
+        text: "📞 Cuộc gọi nhỡ".into(),
+        is_outgoing: false,
+        ..Default::default()
+    };
+    let mlcard = extract_call_card_view(&missed_local).expect("local missed card");
+    assert!(mlcard.is_missed_or_failed);
 }

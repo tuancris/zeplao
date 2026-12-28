@@ -3,6 +3,13 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.46] - 2026-12-28
+
+### Fixed
+
+- Sửa lỗi cuộc gọi thoại/video đã nghe trên điện thoại vẫn bị hiển thị nhầm là **Cuộc gọi nhỡ** / **Bạn bị nhỡ**: bỏ tạo tin gọi nhỡ giả khi cuộc gọi được trả lời hoặc kết thúc trên thiết bị khác, phân tích đầy đủ thời lượng và loại thoại/video cho tin cuộc gọi từ máy chủ Zalo.
+- Đồng bộ trạng thái **đã xem** từ điện thoại theo thời gian thực qua `clearUnreads`, sự kiện tự xem (`seen` / `seenMsgs`) và tin nhắn trả lời gửi từ điện thoại, tự động xóa số tin chưa đọc và lưu mốc đã đọc xuống SQLite.
+
 ## [1.1.45] - 2026-12-28
 
 ### Added

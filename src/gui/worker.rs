@@ -2135,6 +2135,13 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 let _ = gui_tx_ws.send(GuiEvent::SeenEventsReceived(seen_evs));
                                                 ctx_ws.request_repaint();
                                             }
+                                            let read_pts =
+                                                crate::unread::extract_read_points(data_node);
+                                            if !read_pts.is_empty() && session_matches_active(&s_snap) {
+                                                let _ = gui_tx_ws
+                                                    .send(GuiEvent::ReadPointsSynced(read_pts));
+                                                ctx_ws.request_repaint();
+                                            }
                                             let react_evs =
                                                 crate::reactions::parse_reaction_events(data_node);
                                             if !react_evs.is_empty() {
@@ -2287,7 +2294,7 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     let mut st = cps.lock().await;
                                     crate::call::poll_control_events(&s_snap, &mut st).await
                                 };
-                                if let Ok((events, mute_evs, typing_evs, seen_evs, sync_evs)) = ctrl_res {
+                                if let Ok((events, mute_evs, typing_evs, seen_evs, sync_evs, read_pts)) = ctrl_res {
                                     for ev in events {
                                         cb.handle_control_event(ev);
                                     }
@@ -2304,6 +2311,11 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     if !seen_evs.is_empty() && session_matches_active(&s_snap) {
                                         let _ = gui_tx_ctrl
                                             .send(GuiEvent::SeenEventsReceived(seen_evs));
+                                        ctx_ctrl.request_repaint();
+                                    }
+                                    if !read_pts.is_empty() && session_matches_active(&s_snap) {
+                                        let _ = gui_tx_ctrl
+                                            .send(GuiEvent::ReadPointsSynced(read_pts));
                                         ctx_ctrl.request_repaint();
                                     }
                                     if !sync_evs.is_empty() && session_matches_active(&s_snap) {
@@ -3508,6 +3520,20 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                                 );
                                                 let data_node =
                                                     lp_resp.get("data").unwrap_or(&lp_resp);
+                                                crate::unread::merge_read_points(
+                                                    &mut temp_threads,
+                                                    data_node,
+                                                );
+                                                let read_pts =
+                                                    crate::unread::extract_read_points(data_node);
+                                                if !read_pts.is_empty()
+                                                    && session_matches_active(&s)
+                                                {
+                                                    let _ = gui_tx_clone.send(
+                                                        GuiEvent::ReadPointsSynced(read_pts),
+                                                    );
+                                                    ctx_clone.request_repaint();
+                                                }
                                                 let sync_evs =
                                                     crate::chat::extract_mobile_sync_controls(
                                                         data_node,

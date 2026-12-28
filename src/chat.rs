@@ -1755,6 +1755,12 @@ pub fn merge_thread_into(
                 existing_msg.sticker_cate_id = msg.sticker_cate_id;
                 existing_msg.sticker_type = msg.sticker_type;
             }
+            if existing_msg.text.trim() == "Cuộc gọi"
+                && (msg.text.starts_with("📞") || msg.text.starts_with("📹"))
+            {
+                existing_msg.text = msg.text.clone();
+                existing_msg.kind = msg.kind;
+            }
             if existing_msg.link_url.is_none() && msg.link_url.is_some() {
                 existing_msg.link_url = msg.link_url;
                 existing_msg.link_title = msg.link_title;
@@ -8091,6 +8097,7 @@ pub async fn poll_new_messages(
         };
         merge_previews(threads, &lp_resp);
         let data_node = lp_resp.get("data").unwrap_or(&lp_resp);
+        crate::unread::merge_read_points(threads, data_node);
         let more = data_node.get("more").and_then(Value::as_i64).unwrap_or(0);
         let has_reset = pick_str(data_node, &["resetLastActionId"])
             .map(|r| r != "0" && !r.is_empty())
@@ -9785,6 +9792,82 @@ pub fn parse_zinstant_html(html: &str, base: &OaRichCard) -> Option<OaRichCard> 
     (updated != *base).then_some(updated)
 }
 
+fn is_recommended_call_payload(msg_type: &str, raw_content_val: Option<&Value>) -> bool {
+    if matches!(
+        msg_type,
+        "chat.ecall" | "chat.call" | "call.voice" | "call.video"
+    ) {
+        return true;
+    }
+    let Some(parsed) = raw_content_val.and_then(parse_embedded_json) else {
+        return false;
+    };
+    let Some(action) = parsed
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+    else {
+        return false;
+    };
+    matches!(
+        action.as_str(),
+        "recommened.calltime"
+            | "recommened.misscall"
+            | "recommened.calling"
+            | "recommened.receivecall"
+            | "recommended.calltime"
+            | "recommended.misscall"
+            | "recommended.calling"
+            | "recommended.receivecall"
+    )
+}
+
+fn extract_recommended_call_text(
+    msg_type: &str,
+    raw_content_val: Option<&Value>,
+    it: &Value,
+    is_outgoing: bool,
+) -> Option<String> {
+    if !is_recommended_call_payload(msg_type, raw_content_val) {
+        return None;
+    }
+    let parsed = raw_content_val.and_then(parse_embedded_json);
+    let obj = parsed.as_ref().and_then(Value::as_object);
+    let action = obj
+        .and_then(|o| o.get("action"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let description = obj
+        .and_then(|o| o.get("description"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| (msg_type == "call.video").then_some("Cuộc gọi video"));
+    let title = obj
+        .and_then(|o| o.get("title"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let params_raw = obj
+        .and_then(|o| o.get("params"))
+        .or_else(|| it.get("params"))
+        .and_then(|v| match v {
+            Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+            Value::Object(_) => serde_json::to_string(v).ok(),
+            _ => None,
+        });
+    let content_for_fmt = title.or(description).unwrap_or("");
+    let (formatted, _, _) = crate::history_sync::format_sync_v2_call_text(
+        content_for_fmt,
+        action,
+        params_raw.as_deref(),
+        description,
+        is_outgoing,
+    );
+    Some(formatted)
+}
+
 fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
     let msg_type = normalize_msg_type(it);
     let explicit_photo = matches!(msg_type.as_str(), "chat.photo" | "photo" | "image" | "2" | "11");
@@ -9884,7 +9967,9 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
     } else {
         None
     };
-    let is_link_card_msg = !is_voice_msg
+    let is_recommended_call = is_recommended_call_payload(&msg_type, raw_content_val);
+    let is_link_card_msg = !is_recommended_call
+        && !is_voice_msg
         && !is_video_msg
         && oa_card.is_none()
         && (matches!(
@@ -9900,14 +9985,16 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
                 "chat.photo" | "photo" | "2" | "11" | "chat.file" | "file" | "19" | "share.file"
             )));
 
-    let is_photo_msg = !is_video_msg
+    let is_photo_msg = !is_recommended_call
+        && !is_video_msg
         && !is_link_card_msg
         && oa_card.is_none()
         && (explicit_photo
             || link_src.as_deref() == Some("Hình ảnh Zalo")
             || link_url.as_deref().is_some_and(is_zalo_photo_cdn_url)
             || link_thumb.as_deref().is_some_and(is_zalo_photo_cdn_url));
-    let is_file_msg = !explicit_photo
+    let is_file_msg = !is_recommended_call
+        && !explicit_photo
         && !is_voice_msg
         && !is_video_msg
         && oa_card.is_none()
@@ -10162,6 +10249,20 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
             .and_then(Value::as_i64)
             .map(|n| n == 1)
             .unwrap_or(false);
+
+    let mut link_desc = link_desc;
+    if is_recommended_call {
+        if let Some(call_text) =
+            extract_recommended_call_text(&msg_type, raw_content_val, it, is_outgoing)
+        {
+            content = call_text;
+            link_url = None;
+            link_title = None;
+            link_desc = None;
+            link_thumb = None;
+            link_src = None;
+        }
+    }
 
     let ts = it
         .get("ts")
@@ -12313,6 +12414,9 @@ pub struct TypingEvent {
 pub struct SeenEvent {
     pub thread_id: String,
     pub uid: String,
+    pub to_id: Option<String>,
+    pub msg_id: Option<String>,
+    pub is_group: bool,
     pub seen_ts: i64,
 }
 
@@ -12406,11 +12510,18 @@ pub fn extract_typing_and_seen_controls(data_node: &Value) -> (Vec<TypingEvent>,
                 uid: from_uid,
                 is_typing,
             });
-        } else if act_type == "seen" || act_type == "read" || act == "seen" {
+        } else if act_type == "seen"
+            || act_type == "read"
+            || act == "seen"
+            || act == "seen_msg"
+            || act_type == "seen_msg"
+            || act_type == "group_seen"
+        {
             let from_uid = d
                 .get("fromUid")
                 .or_else(|| d.get("uid"))
                 .or_else(|| d.get("from"))
+                .or_else(|| d.get("uidFrom"))
                 .and_then(|v| {
                     v.as_str()
                         .map(str::to_owned)
@@ -12418,17 +12529,28 @@ pub fn extract_typing_and_seen_controls(data_node: &Value) -> (Vec<TypingEvent>,
                 })
                 .unwrap_or_default();
 
-            let grid = d.get("grid").and_then(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| v.as_i64().map(|n| n.to_string()))
-            });
+            let grid = d
+                .get("grid")
+                .or_else(|| d.get("groupId"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                });
 
-            let to_id = d.get("toid").or_else(|| d.get("toId")).and_then(|v| {
-                v.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| v.as_i64().map(|n| n.to_string()))
-            });
+            let to_id = d
+                .get("toid")
+                .or_else(|| d.get("toId"))
+                .or_else(|| d.get("idTo"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                });
+
+            let is_group = grid.is_some()
+                || d.get("isGroup")
+                    .is_some_and(|v| v.as_bool() == Some(true) || v.as_i64() == Some(1));
 
             let thread_id = if let Some(g) = grid {
                 if g.starts_with('g') || g.starts_with('G') {
@@ -12438,11 +12560,23 @@ pub fn extract_typing_and_seen_controls(data_node: &Value) -> (Vec<TypingEvent>,
                 }
             } else if !from_uid.is_empty() {
                 from_uid.clone()
-            } else if let Some(t) = to_id {
-                t
+            } else if let Some(ref t) = to_id {
+                t.clone()
             } else {
                 continue;
             };
+
+            let msg_id = d
+                .get("lastMsgId")
+                .or_else(|| d.get("realMsgId"))
+                .or_else(|| d.get("globalMsgId"))
+                .or_else(|| d.get("msgId"))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .filter(|s| !s.is_empty() && s != "0");
 
             let seen_ts = d
                 .get("seenTime")
@@ -12453,8 +12587,104 @@ pub fn extract_typing_and_seen_controls(data_node: &Value) -> (Vec<TypingEvent>,
             seen_events.push(SeenEvent {
                 thread_id,
                 uid: from_uid,
+                to_id,
+                msg_id,
+                is_group,
                 seen_ts,
             });
+        }
+    }
+
+    // Also parse top-level `seenMsgs` / `seenGroups` (WebSocket cmd 503 / 523 read receipts).
+    for key in ["seenMsgs", "seenGroups"] {
+        if let Some(arr) = data_node.get(key).and_then(Value::as_array) {
+            for item in arr {
+                let grid = item
+                    .get("grid")
+                    .or_else(|| item.get("groupId"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    });
+                let to_id = item
+                    .get("idTo")
+                    .or_else(|| item.get("toid"))
+                    .or_else(|| item.get("toId"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    });
+                let from_uid = item
+                    .get("fromUid")
+                    .or_else(|| item.get("uidFrom"))
+                    .or_else(|| item.get("uid"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .unwrap_or_default();
+                let msg_id = item
+                    .get("lastMsgId")
+                    .or_else(|| item.get("realMsgId"))
+                    .or_else(|| item.get("globalMsgId"))
+                    .or_else(|| item.get("msgId"))
+                    .and_then(|v| {
+                        v.as_str()
+                            .map(str::to_owned)
+                            .or_else(|| v.as_i64().map(|n| n.to_string()))
+                    })
+                    .filter(|s| !s.is_empty() && s != "0");
+                let seen_ts = item
+                    .get("seenTime")
+                    .or_else(|| item.get("ts"))
+                    .and_then(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+                    .unwrap_or(0);
+                let is_group = grid.is_some() || key == "seenGroups";
+                let thread_id = if let Some(g) = grid {
+                    if g.starts_with('g') || g.starts_with('G') {
+                        g
+                    } else {
+                        format!("g{g}")
+                    }
+                } else if !from_uid.is_empty() {
+                    from_uid.clone()
+                } else if let Some(ref t) = to_id {
+                    t.clone()
+                } else {
+                    continue;
+                };
+                if let Some(uids) = item.get("seenUids").and_then(Value::as_array) {
+                    for u in uids {
+                        let uid_s = u
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| u.as_i64().map(|n| n.to_string()))
+                            .unwrap_or_default();
+                        if !uid_s.is_empty() {
+                            seen_events.push(SeenEvent {
+                                thread_id: thread_id.clone(),
+                                uid: uid_s,
+                                to_id: to_id.clone(),
+                                msg_id: msg_id.clone(),
+                                is_group,
+                                seen_ts,
+                            });
+                        }
+                    }
+                } else {
+                    seen_events.push(SeenEvent {
+                        thread_id,
+                        uid: from_uid,
+                        to_id,
+                        msg_id,
+                        is_group,
+                        seen_ts,
+                    });
+                }
+            }
         }
     }
 
@@ -13577,4 +13807,91 @@ pub async fn leave_group(s: &Session, grid: &str, silent: bool) -> Result<Value>
         }
     }
     Ok(resp)
+}
+
+#[cfg(test)]
+mod call_and_seen_sync_tests {
+    use super::*;
+
+    #[test]
+    fn parse_chat_message_formats_recommended_answered_voice_and_video_calls() {
+        let voice_raw = json!({
+            "msgId": "8645458204756",
+            "uidFrom": "6963996899968062268",
+            "msgType": "chat.recommended",
+            "ts": "1798379051151",
+            "content": {
+                "action": "recommened.calltime",
+                "description": "Cuộc gọi",
+                "title": "02:02",
+                "params": "{\"calltype\":0,\"duration\":122,\"isCaller\":0}"
+            }
+        });
+        let voice = parse_chat_message(&voice_raw).expect("voice call parsed");
+        assert_eq!(voice.text, "📞 Cuộc gọi thoại đến (122s)");
+        assert_eq!(voice.kind, crate::message_model::MessageKind::Text);
+
+        let video_raw = json!({
+            "msgId": "8645458204757",
+            "uidFrom": "6963996899968062268",
+            "msgType": "chat.recommended",
+            "ts": "1798379099000",
+            "content": {
+                "action": "recommened.calltime",
+                "description": "Cuộc gọi video",
+                "title": "",
+                "params": "{\"calltype\":1,\"duration\":45,\"isCaller\":0}"
+            }
+        });
+        let video = parse_chat_message(&video_raw).expect("video call parsed");
+        assert_eq!(video.text, "📹 Cuộc gọi video đến (45s)");
+
+        let missed_raw = json!({
+            "msgId": "8645458204758",
+            "uidFrom": "6963996899968062268",
+            "msgType": "chat.recommended",
+            "ts": "1798379150000",
+            "content": {
+                "action": "recommened.misscall",
+                "description": "Cuộc gọi",
+                "title": "",
+                "params": "{\"calltype\":0,\"duration\":0,\"reason\":2,\"isCaller\":0}"
+            }
+        });
+        let missed = parse_chat_message(&missed_raw).expect("missed call parsed");
+        assert_eq!(missed.text, "📞 Cuộc gọi thoại đến (0s) — Bạn bị nhỡ");
+    }
+
+    #[test]
+    fn extract_typing_and_seen_controls_parses_self_seen_and_seen_msgs() {
+        let payload = json!({
+            "controls": [
+                {
+                    "content": {
+                        "act_type": "seen",
+                        "data": "{\"fromUid\":\"2279380700252792888\",\"toid\":\"6963996899968062268\",\"realMsgId\":\"8646123456\",\"seenTime\":1798400000}"
+                    }
+                }
+            ],
+            "seenMsgs": [
+                {
+                    "fromUid": "2279380700252792888",
+                    "idTo": "523349478701372122",
+                    "grid": "523349478701372122",
+                    "msgId": "8646139391302",
+                    "seenTime": 1798400010
+                }
+            ]
+        });
+
+        let (_, seen) = extract_typing_and_seen_controls(&payload);
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].uid, "2279380700252792888");
+        assert_eq!(seen[0].to_id.as_deref(), Some("6963996899968062268"));
+        assert_eq!(seen[0].msg_id.as_deref(), Some("8646123456"));
+        assert!(!seen[0].is_group);
+        assert_eq!(seen[1].thread_id, "g523349478701372122");
+        assert!(seen[1].is_group);
+        assert_eq!(seen[1].msg_id.as_deref(), Some("8646139391302"));
+    }
 }
