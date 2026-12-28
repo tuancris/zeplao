@@ -3,6 +3,17 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.45] - 2026-12-28
+
+### Added
+
+- Thêm popup **Kết bạn** cho phép nhập hoặc chỉnh sửa lời nhắn chào mừng (tối đa 150 ký tự, tùy chọn bỏ trống để dùng lời chào mặc định) khi gửi lời mời kết bạn mới từ khung chat người lạ, tìm số điện thoại và thẻ liên hệ.
+
+### Fixed
+
+- Sửa lỗi badge số tin chưa đọc (thanh điều hướng trái, tiêu đề cửa sổ, khay hệ thống, taskbar và thư mục chat) bị lệch với danh sách **Chưa đọc** do cộng cả tin chưa đọc của các cuộc trò chuyện đang ẩn.
+- Đồng bộ lại số tin chưa đọc khi tin nhắn được đọc trên thiết bị khác, khi mở khoá hội thoại ẩn hoặc khi đánh dấu đã đọc thủ công.
+
 ## [1.1.44] - 2026-12-25
 
 ### Fixed

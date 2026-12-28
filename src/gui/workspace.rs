@@ -628,7 +628,7 @@ impl ZaloGuiApp {
                             pal.text_secondary
                         },
                     );
-                    let nav_unread: usize = self.unread_counts.values().sum();
+                    let nav_unread: usize = self.visible_unread_total();
                     if nav_unread > 0 {
                         let badge_txt = if nav_unread > 99 {
                             "99+".to_string()
@@ -951,6 +951,7 @@ impl ZaloGuiApp {
             self.render_video_player_modal(ctx, pal);
             self.render_doc_viewer_modal(ctx, pal);
             self.render_phone_lookup_modal(ctx, pal);
+            self.render_add_friend_modal(ctx, pal);
             self.render_settings_modal(ctx, pal);
             self.render_hidden_pin_modal(ctx, pal);
             return;
@@ -969,6 +970,7 @@ impl ZaloGuiApp {
             self.render_video_player_modal(ctx, pal);
             self.render_doc_viewer_modal(ctx, pal);
             self.render_phone_lookup_modal(ctx, pal);
+            self.render_add_friend_modal(ctx, pal);
             self.render_settings_modal(ctx, pal);
             self.render_hidden_pin_modal(ctx, pal);
             return;
@@ -1460,10 +1462,7 @@ impl ZaloGuiApp {
                             let unread_cnt = self
                                 .threads
                                 .iter()
-                                .filter(|t| {
-                                    (self.thread_is_unread(&t.id) || t.unread.has_badge())
-                                        && !self.is_thread_hidden(&t.id, t.presentation.hidden)
-                                })
+                                .filter(|t| self.visible_thread_unread_count(t) > 0)
                                 .count();
                             ui.add_space(4.0);
                             let filter_row = unread_filter_row(
@@ -1604,7 +1603,7 @@ impl ZaloGuiApp {
                     if unread_only {
                         self.unread_filter_keep.hash(&mut h);
                         for t in &self.threads {
-                            self.thread_is_unread(&t.id).hash(&mut h);
+                            (self.thread_is_unread(&t.id) || t.unread.has_badge()).hash(&mut h);
                         }
                     }
                     if pinned_only {
@@ -2127,7 +2126,13 @@ impl ZaloGuiApp {
                                         clean_prev.to_string()
                                     }
                                 };
-                                let unread_n = self.unread_counts.get(&t.id).copied().unwrap_or(0);
+                                let unread_n = self
+                                    .unread_counts
+                                    .get(&t.id)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    .max(t.unread.count())
+                                    .max(usize::from(t.unread.marked_unread));
                                 let react_n =
                                     self.reaction_unread_counts.get(&t.id).copied().unwrap_or(0);
                                 let has_draft = self.draft_threads.contains(&t.id);
@@ -2813,11 +2818,29 @@ impl ZaloGuiApp {
                         ThreadCtxAction::ToggleUnread(tid, is_group, unread) => {
                             if unread {
                                 self.unread_counts.insert(tid.clone(), 1);
+                                if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+                                    t.unread.marked_unread = true;
+                                }
                                 self.show_toast("Đã đánh dấu chưa đọc");
                             } else {
                                 self.unread_counts.remove(&tid);
                                 self.reaction_unread_counts.remove(&tid);
+                                if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+                                    if let Some(mid) = crate::gui::advance_thread_read_point(t) {
+                                        let tid_c = tid.clone();
+                                        let uin_c = self.user_uin.clone();
+                                        std::thread::spawn(move || {
+                                            let db = crate::store::db_path_for_account(&uin_c);
+                                            if let Ok(mut store) =
+                                                crate::store::MessageStore::open(&db)
+                                            {
+                                                let _ = store.set_thread_read(&tid_c, &mid);
+                                            }
+                                        });
+                                    }
+                                }
                             }
+                            self.thread_list_cache = None;
                             if let Some(tx) = WORKER_TX.get() {
                                 let _ = tx.send(WorkerCmd::MarkThreadUnread {
                                     thread_id: tid,
@@ -6629,16 +6652,15 @@ impl ZaloGuiApp {
                                             .on_hover_cursor(CursorIcon::PointingHand)
                                             .clicked()
                                         {
-                                            if let Some(tx) = WORKER_TX.get() {
-                                                let _ = tx.send(WorkerCmd::AddFriend {
-                                                    user_id: thread_id.clone(),
-                                                    user_name: thread_name.clone(),
-                                                });
-                                            }
-                                            self.show_toast(format!(
-                                                "Đã gửi lời mời kết bạn tới {}",
-                                                thread_name
-                                            ));
+                                            let avatar = self
+                                                .threads
+                                                .get(self.selected_thread_index)
+                                                .and_then(|t| t.avatar.clone());
+                                            self.open_add_friend_modal(
+                                                thread_id.clone(),
+                                                thread_name.clone(),
+                                                avatar,
+                                            );
                                         }
                                     }
                                     _ => {}
@@ -7465,6 +7487,7 @@ impl ZaloGuiApp {
                                                 crate::login::unix_now().saturating_mul(1000);
                                             let any_chat_modal_open = self.settings_modal_open
                                                 || self.phone_modal_open
+                                                || self.add_friend_modal.is_some()
                                                 || self.update_modal_open
                                                 || self.feed_modal_open
                                                 || self.schedule_modal_open
@@ -8125,12 +8148,15 @@ impl ZaloGuiApp {
                                     self.open_direct_chat(&id, &name, Some(avatar));
                                 }
                                 BubbleAction::CardFriend(user_id, user_name, accept) => {
-                                    if let Some(tx) = WORKER_TX.get() {
-                                        let _ = tx.send(if accept {
-                                            WorkerCmd::AcceptFriend { user_id, user_name }
-                                        } else {
-                                            WorkerCmd::AddFriend { user_id, user_name }
-                                        });
+                                    if accept {
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::AcceptFriend {
+                                                user_id,
+                                                user_name,
+                                            });
+                                        }
+                                    } else {
+                                        self.open_add_friend_modal(user_id, user_name, None);
                                     }
                                 }
                                 BubbleAction::CopyPhoto(url, caption) => self.copy_photo(url, caption),
@@ -9777,6 +9803,7 @@ impl ZaloGuiApp {
         self.render_video_player_modal(ctx, pal);
         self.render_doc_viewer_modal(ctx, pal);
         self.render_phone_lookup_modal(ctx, pal);
+        self.render_add_friend_modal(ctx, pal);
         self.render_schedule_modal(ctx, pal);
         self.render_saved_modal(ctx, pal);
         self.render_reminder_ui(ctx, pal);
@@ -11366,8 +11393,11 @@ impl ZaloGuiApp {
     pub(super) fn folder_unread_count(&self, f: &crate::gui::ChatFolder) -> usize {
         self.threads
             .iter()
-            .filter(|t| self.thread_matches_folder(t, f))
-            .map(|t| self.unread_counts.get(&t.id).copied().unwrap_or(0))
+            .filter(|t| {
+                !self.is_thread_hidden(&t.id, t.presentation.hidden)
+                    && self.thread_matches_folder(t, f)
+            })
+            .map(|t| self.visible_thread_unread_count(t))
             .sum()
     }
 

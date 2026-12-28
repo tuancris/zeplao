@@ -699,6 +699,7 @@ pub enum WorkerCmd {
     AddFriend {
         user_id: String,
         user_name: String,
+        message: String,
     },
     CheckFriendStatus {
         user_id: String,
@@ -5517,10 +5518,15 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 }
                             });
                         }
-                        WorkerCmd::AddFriend { user_id, user_name } => {
+                        WorkerCmd::AddFriend {
+                            user_id,
+                            user_name,
+                            message,
+                        } => {
                             let session_clone = session.clone();
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
+                            let greeting = crate::gui::normalize_friend_request_message(&message);
                             tokio::spawn(async move {
                                 let s = session_clone.lock().await.clone();
                                 // Check if there is an incoming request we can accept directly
@@ -5537,12 +5543,8 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     ctx_clone.request_repaint();
                                     return;
                                 }
-                                match crate::chat::send_friend_request(
-                                    &s,
-                                    &user_id,
-                                    "Xin chào, kết bạn với mình nhé!",
-                                )
-                                .await
+                                match crate::chat::send_friend_request(&s, &user_id, &greeting)
+                                    .await
                                 {
                                     Ok(_) => {
                                         let _ = gui_tx_clone.send(GuiEvent::FriendStatusChecked {

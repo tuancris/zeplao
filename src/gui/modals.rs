@@ -1254,6 +1254,19 @@ impl ZaloGuiApp {
                     });
                 }
                 self.unread_counts.remove(&tid);
+                self.reaction_unread_counts.remove(&tid);
+                if let Some(t) = self.threads.iter_mut().find(|t| t.id == tid) {
+                    if let Some(mid) = crate::gui::advance_thread_read_point(t) {
+                        let tid_c = tid.clone();
+                        let uin_c = self.user_uin.clone();
+                        std::thread::spawn(move || {
+                            let db = crate::store::db_path_for_account(&uin_c);
+                            if let Ok(mut store) = crate::store::MessageStore::open(&db) {
+                                let _ = store.set_thread_read(&tid_c, &mid);
+                            }
+                        });
+                    }
+                }
                 if let Some(tx) = WORKER_TX.get() {
                     let _ = tx.send(WorkerCmd::SendMessage {
                         mentions: Vec::new(),
@@ -1268,6 +1281,19 @@ impl ZaloGuiApp {
                 if let Some(idx) = self.threads.iter().position(|t| t.id == tid) {
                     self.selected_thread_index = idx;
                     self.unread_counts.remove(&tid);
+                    self.reaction_unread_counts.remove(&tid);
+                    if let Some(t) = self.threads.get_mut(idx) {
+                        if let Some(mid) = crate::gui::advance_thread_read_point(t) {
+                            let tid_c = tid.clone();
+                            let uin_c = self.user_uin.clone();
+                            std::thread::spawn(move || {
+                                let db = crate::store::db_path_for_account(&uin_c);
+                                if let Ok(mut store) = crate::store::MessageStore::open(&db) {
+                                    let _ = store.set_thread_read(&tid_c, &mid);
+                                }
+                            });
+                        }
+                    }
                 }
                 ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1398,7 +1424,7 @@ impl ZaloGuiApp {
         if !self.phone_modal_open {
             return;
         }
-        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+        if self.add_friend_modal.is_none() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.phone_modal_open = false;
             return;
         }
@@ -1406,7 +1432,8 @@ impl ZaloGuiApp {
         let mut open = true;
         let mut trigger_lookup: Option<String> = None;
         let mut open_chat_user: Option<crate::chat::PhoneLookupResult> = None;
-        let mut add_friend_user: Option<(String, String)> = None;
+        let mut accept_friend_user: Option<(String, String)> = None;
+        let mut add_friend_user: Option<(String, String, Option<String>)> = None;
 
         egui::Window::new("Tìm kiếm Số điện thoại & Kết bạn Zalo")
             .open(&mut open)
@@ -1635,7 +1662,7 @@ impl ZaloGuiApp {
                                             .on_hover_cursor(CursorIcon::PointingHand)
                                             .clicked()
                                         {
-                                            add_friend_user = Some((
+                                            accept_friend_user = Some((
                                                 prof.user_id.clone(),
                                                 prof.display_name.clone(),
                                             ));
@@ -1663,6 +1690,8 @@ impl ZaloGuiApp {
                                             add_friend_user = Some((
                                                 prof.user_id.clone(),
                                                 prof.display_name.clone(),
+                                                (!prof.avatar.trim().is_empty())
+                                                    .then(|| prof.avatar.clone()),
                                             ));
                                         }
                                     }
@@ -1685,18 +1714,99 @@ impl ZaloGuiApp {
             self.open_direct_chat(&prof.user_id, &prof.display_name, Some(prof.avatar));
         }
 
-        if let Some((uid, uname)) = add_friend_user {
+        if let Some((uid, uname)) = accept_friend_user {
             if let Some(tx) = WORKER_TX.get() {
-                let _ = tx.send(WorkerCmd::AddFriend {
+                let _ = tx.send(WorkerCmd::AcceptFriend {
                     user_id: uid,
                     user_name: uname.clone(),
                 });
             }
-            self.show_toast(format!("Đang gửi lời mời kết bạn tới {uname}…"));
+            self.show_toast(format!("Đang đồng ý kết bạn với {uname}…"));
+        }
+
+        if let Some((uid, uname, avatar)) = add_friend_user {
+            self.open_add_friend_modal(uid, uname, avatar);
         }
 
         if !open {
             self.phone_modal_open = false;
+        }
+    }
+
+    pub(super) fn render_add_friend_modal(&mut self, ctx: &egui::Context, pal: &ThemePalette) {
+        let Some(mut st) = self.add_friend_modal.take() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            return;
+        }
+
+        let mut close = false;
+        let mut submit = false;
+        let screen = ctx.screen_rect();
+        egui::Area::new(Id::new("add_friend_modal_scrim"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (rect, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    rect,
+                    Rounding::ZERO,
+                    Color32::from_black_alpha(if pal.is_dark { 170 } else { 110 }),
+                );
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+
+        let mw = (screen.width() - 32.0).clamp(280.0, 400.0);
+        egui::Window::new("add_friend_modal_win")
+            .id(Id::new("add_friend_modal_win"))
+            .order(egui::Order::Foreground)
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(mw, 0.0))
+            .frame(
+                egui::Frame::none()
+                    .fill(pal.bg_elevated)
+                    .stroke(Stroke::new(1.2_f32, pal.border))
+                    .rounding(Rounding::same(12.0))
+                    .inner_margin(Margin::same(18.0)),
+            )
+            .show(ctx, |ui| {
+                let iw = (mw - 36.0).max(220.0);
+                ui.set_min_width(iw);
+                ui.set_max_width(iw);
+
+                let (want_close, want_submit) = add_friend_modal_contents(
+                    ui,
+                    pal,
+                    iw,
+                    &mut st,
+                    &self.sticker_textures,
+                    &mut self.loading_stickers,
+                );
+                close |= want_close;
+                submit |= want_submit;
+            });
+
+        if submit {
+            let final_msg = crate::gui::normalize_friend_request_message(&st.message);
+            if let Some(tx) = WORKER_TX.get() {
+                let _ = tx.send(WorkerCmd::AddFriend {
+                    user_id: st.user_id,
+                    user_name: st.user_name.clone(),
+                    message: final_msg,
+                });
+            }
+            self.show_toast(format!("Đang gửi lời mời kết bạn tới {}…", st.user_name));
+            return;
+        }
+
+        if !close {
+            self.add_friend_modal = Some(st);
         }
     }
     fn render_blocked_contacts(&mut self, ui: &mut egui::Ui, pal: &ThemePalette, width: f32) {
@@ -5859,6 +5969,23 @@ impl ZaloGuiApp {
                                 self.unread_counts.remove(&thread_id);
                                 self.reaction_unread_counts.remove(&thread_id);
                                 if let Some(t) = self.threads.get_mut(resolved_idx) {
+                                    for m in &t.messages {
+                                        if !m.id.is_empty() {
+                                            self.notified_msg_ids.insert(m.id.clone());
+                                        }
+                                    }
+                                    if let Some(mid) = crate::gui::advance_thread_read_point(t) {
+                                        let tid_c = thread_id.clone();
+                                        let uin_c = self.user_uin.clone();
+                                        std::thread::spawn(move || {
+                                            let db = crate::store::db_path_for_account(&uin_c);
+                                            if let Ok(mut store) =
+                                                crate::store::MessageStore::open(&db)
+                                            {
+                                                let _ = store.set_thread_read(&tid_c, &mid);
+                                            }
+                                        });
+                                    }
                                     if (is_group || t.name.contains("Cloud của tôi"))
                                         && t.messages.is_empty()
                                     {
@@ -14043,6 +14170,183 @@ fn extract_markdown_links_inline(s: &str) -> String {
     out
 }
 
+fn add_friend_modal_contents(
+    ui: &mut egui::Ui,
+    pal: &ThemePalette,
+    iw: f32,
+    st: &mut crate::gui::AddFriendModalState,
+    sticker_textures: &HashMap<String, TextureHandle>,
+    loading_stickers: &mut HashSet<String>,
+) -> (bool, bool) {
+    let mut close = false;
+    let mut submit = false;
+
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Kết bạn")
+                .size(15.0)
+                .color(pal.text_primary)
+                .strong(),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let (cr, c_resp) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::click());
+            if c_resp.hovered() {
+                ui.painter().rect_filled(cr, Rounding::same(6.0), pal.bg_hover);
+            }
+            draw_lucide_icon(ui.painter(), cr.center(), lucide::X, 14.0, pal.text_secondary);
+            if c_resp.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                close = true;
+            }
+        });
+    });
+
+    ui.add_space(10.0);
+
+    ui.horizontal(|ui| {
+        let (av_r, _) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::hover());
+        paint_user_avatar(
+            ui.painter(),
+            av_r.center(),
+            20.0,
+            &st.user_name,
+            false,
+            st.avatar.as_deref(),
+            sticker_textures,
+            loading_stickers,
+        );
+        ui.add_space(8.0);
+        ui.vertical(|ui| {
+            ui.label(
+                RichText::new(&st.user_name)
+                    .size(13.8)
+                    .color(pal.text_primary)
+                    .strong(),
+            );
+            ui.label(
+                RichText::new("Gửi lời mời kết bạn Zalo")
+                    .size(11.6)
+                    .color(pal.text_muted),
+            );
+        });
+    });
+
+    ui.add_space(12.0);
+
+    let char_count = st.message.chars().count();
+    ui.horizontal(|ui| {
+        ui.label(
+            RichText::new("Lời nhắn (tùy chọn)")
+                .size(12.2)
+                .color(pal.text_secondary)
+                .strong(),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            ui.label(
+                RichText::new(format!(
+                    "{char_count}/{}",
+                    crate::gui::MAX_FRIEND_REQUEST_MESSAGE_CHARS
+                ))
+                .size(11.2)
+                .color(if char_count >= crate::gui::MAX_FRIEND_REQUEST_MESSAGE_CHARS {
+                    pal.warning
+                } else {
+                    pal.text_muted
+                }),
+            );
+            if !st.message.is_empty() {
+                let clear_btn = egui::Button::new(
+                    RichText::new("Xoá")
+                        .size(11.2)
+                        .color(pal.text_secondary),
+                )
+                .frame(false);
+                if ui
+                    .add(clear_btn)
+                    .on_hover_cursor(CursorIcon::PointingHand)
+                    .clicked()
+                {
+                    st.message.clear();
+                    st.focus_pending = true;
+                }
+            }
+        });
+    });
+
+    ui.add_space(6.0);
+
+    egui::Frame::none()
+        .fill(pal.bg_input)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .rounding(Rounding::same(8.0))
+        .inner_margin(Margin::symmetric(10.0, 8.0))
+        .show(ui, |ui| {
+            let te_resp = ui.add(
+                egui::TextEdit::multiline(&mut st.message)
+                    .id(Id::new("add_friend_msg_input"))
+                    .frame(false)
+                    .desired_width((iw - 20.0).max(160.0))
+                    .desired_rows(4)
+                    .hint_text("Nhập lời nhắn kết bạn (để trống sẽ gửi lời chào mặc định)…"),
+            );
+            if st.focus_pending {
+                te_resp.request_focus();
+                st.focus_pending = false;
+            }
+        });
+
+    if st.message.chars().count() > crate::gui::MAX_FRIEND_REQUEST_MESSAGE_CHARS {
+        st.message = crate::gui::clamp_friend_request_message(&st.message);
+    }
+
+    if ui.input(|i| {
+        (i.modifiers.ctrl || i.modifiers.command) && i.key_pressed(Key::Enter)
+    }) {
+        submit = true;
+    }
+
+    ui.add_space(14.0);
+
+    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+        let send_btn = egui::Button::new(
+            RichText::new("Kết bạn")
+                .size(12.8)
+                .color(pal.primary_fg)
+                .strong(),
+        )
+        .fill(pal.primary)
+        .rounding(Rounding::same(8.0))
+        .min_size(Vec2::new(104.0, 32.0));
+        if ui
+            .add(send_btn)
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+        {
+            submit = true;
+        }
+
+        ui.add_space(6.0);
+
+        let cancel_btn = egui::Button::new(
+            RichText::new("Hủy")
+                .size(12.6)
+                .color(pal.text_secondary),
+        )
+        .fill(pal.bg_input)
+        .stroke(Stroke::new(1.0_f32, pal.border))
+        .rounding(Rounding::same(8.0))
+        .min_size(Vec2::new(76.0, 32.0));
+        if ui
+            .add(cancel_btn)
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .clicked()
+        {
+            close = true;
+        }
+    });
+
+    (close, submit)
+}
+
 #[cfg(test)]
 mod notification_viewport_tests {
     use super::*;
@@ -14056,5 +14360,70 @@ mod notification_viewport_tests {
         );
 
         assert_eq!(builder.active, Some(false));
+    }
+
+    #[test]
+    fn add_friend_modal_allows_sending_default_or_custom_message_and_clamps_length() {
+        let ctx = egui::Context::default();
+        let pal = ThemePalette::dark();
+        let textures = HashMap::new();
+        let mut loading = HashSet::new();
+
+        // 1. Over-limit message is clamped cleanly to 150 characters.
+        let mut st = crate::gui::AddFriendModalState {
+            user_id: "999".into(),
+            user_name: "Người mới".into(),
+            avatar: None,
+            message: "x".repeat(180),
+            focus_pending: true,
+        };
+        let mut result = (false, false);
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                result = add_friend_modal_contents(
+                    ui,
+                    &pal,
+                    360.0,
+                    &mut st,
+                    &textures,
+                    &mut loading,
+                );
+            });
+        });
+        assert_eq!(
+            st.message.chars().count(),
+            crate::gui::MAX_FRIEND_REQUEST_MESSAGE_CHARS
+        );
+        assert!(!st.focus_pending);
+        assert_eq!(result, (false, false));
+
+        // 2. Ctrl+Enter submits immediately, even when message was cleared.
+        st.message.clear();
+        let mut input = egui::RawInput::default();
+        input.modifiers.ctrl = true;
+        input.events.push(egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: input.modifiers,
+        });
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                result = add_friend_modal_contents(
+                    ui,
+                    &pal,
+                    360.0,
+                    &mut st,
+                    &textures,
+                    &mut loading,
+                );
+            });
+        });
+        assert_eq!(result, (false, true));
+        assert_eq!(
+            crate::gui::normalize_friend_request_message(&st.message),
+            crate::gui::FALLBACK_FRIEND_REQUEST_MESSAGE
+        );
     }
 }

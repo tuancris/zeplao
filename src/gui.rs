@@ -2368,6 +2368,16 @@ pub struct ZaloGuiApp {
     pub(super) unlocked_hidden_threads: HashSet<String>,
     pub(super) hidden_pin_modal: Option<HiddenPinModalState>,
     pub(super) hidden_pin_search_cache: (String, bool),
+    pub(super) add_friend_modal: Option<AddFriendModalState>,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct AddFriendModalState {
+    pub(super) user_id: String,
+    pub(super) user_name: String,
+    pub(super) avatar: Option<String>,
+    pub(super) message: String,
+    pub(super) focus_pending: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -2837,6 +2847,7 @@ impl ZaloGuiApp {
             unlocked_hidden_threads: HashSet::new(),
             hidden_pin_modal: None,
             hidden_pin_search_cache: (String::new(), false),
+            add_friend_modal: None,
         };
         let mut app = app;
         let _ = app.reload_custom_sticker_packs();
@@ -3901,12 +3912,56 @@ impl ZaloGuiApp {
         self.unlocked_hidden_threads.clear();
         self.hidden_pin_modal = None;
         self.hidden_pin_search_cache = (String::new(), false);
+        self.add_friend_modal = None;
         self.app_lock_ui.clear_sensitive_on_lock();
         ctx.request_repaint();
     }
 
     pub(super) fn is_thread_hidden(&self, tid: &str, presentation_hidden: bool) -> bool {
         self.settings.hidden_threads.contains(tid) || presentation_hidden
+    }
+
+    pub(super) fn visible_thread_unread_count(&self, t: &crate::chat::Thread) -> usize {
+        if self.is_thread_hidden(&t.id, t.presentation.hidden) {
+            return 0;
+        }
+        self.unread_counts
+            .get(&t.id)
+            .copied()
+            .unwrap_or(0)
+            .max(t.unread.count())
+            .max(usize::from(t.unread.marked_unread))
+    }
+
+    pub(super) fn visible_unread_total(&self) -> usize {
+        visible_unread_total_for_threads(
+            &self.threads,
+            &self.unread_counts,
+            &self.settings.hidden_threads,
+        )
+    }
+
+    pub(super) fn open_add_friend_modal(
+        &mut self,
+        user_id: String,
+        user_name: String,
+        avatar: Option<String>,
+    ) {
+        let resolved_avatar = avatar.filter(|a| !a.trim().is_empty()).or_else(|| {
+            self.threads
+                .iter()
+                .find(|t| t.id == user_id)
+                .and_then(|t| t.avatar.clone())
+                .filter(|a| !a.trim().is_empty())
+        });
+        let message = default_friend_request_message(&self.user_name);
+        self.add_friend_modal = Some(AddFriendModalState {
+            user_id,
+            user_name,
+            avatar: resolved_avatar,
+            message,
+            focus_pending: true,
+        });
     }
 
     pub(super) fn is_thread_hidden_locked(
@@ -4062,6 +4117,7 @@ impl ZaloGuiApp {
         self.unlocked_hidden_threads.clear();
         self.hidden_pin_modal = None;
         self.hidden_pin_search_cache = (String::new(), false);
+        self.add_friend_modal = None;
         self.login_in_progress = false;
         self.qr_texture = None;
         self.qr_status = "Chọn tài khoản đã lưu hoặc tạo mã QR để đăng nhập.".into();
@@ -4233,7 +4289,7 @@ impl ZaloGuiApp {
         let Some(t) = self.threads.get_mut(self.selected_thread_index) else {
             return;
         };
-        let had_unread = self.unread_counts.remove(&tid).is_some();
+        let had_unread = self.unread_counts.remove(&tid).is_some() || t.unread.has_badge();
         let had_react = self.reaction_unread_counts.remove(&tid).is_some();
         if !had_unread && !had_react {
             return;
@@ -4532,7 +4588,18 @@ impl ZaloGuiApp {
                                         .map(|m| (m.id.clone(), m.sender.clone(), m.text.clone()))
                                         .collect::<Vec<_>>()
                                 });
+                                let prev_seen = existing.unread.last_seen_id.clone();
+                                let prev_marked_unread = existing.unread.marked_unread;
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                if existing.unread.last_seen_id != prev_seen
+                                    || (incoming_settings_fresh
+                                        && existing.unread.marked_unread != prev_marked_unread)
+                                {
+                                    reconcile_thread_unread_count(&mut self.unread_counts, existing);
+                                    if !self.unread_counts.contains_key(&existing.id) {
+                                        self.reaction_unread_counts.remove(&existing.id);
+                                    }
+                                }
                                 if let Some(until) = settings_muted_until {
                                     existing.presentation.muted = true;
                                     existing.unread.muted = true;
@@ -4632,6 +4699,18 @@ impl ZaloGuiApp {
                                             }
                                         }
                                     }
+                                    if existing.unread.last_seen_id != prev_seen
+                                        || (incoming_settings_fresh
+                                            && existing.unread.marked_unread != prev_marked_unread)
+                                    {
+                                        reconcile_thread_unread_count(
+                                            &mut self.unread_counts,
+                                            existing,
+                                        );
+                                        if !self.unread_counts.contains_key(&existing.id) {
+                                            self.reaction_unread_counts.remove(&existing.id);
+                                        }
+                                    }
                                 }
                                 let added = existing.messages.len().saturating_sub(old_len);
                                 if added > 0 {
@@ -4696,7 +4775,18 @@ impl ZaloGuiApp {
                                 !update_ids.contains(&t.id)
                                     && crate::chat::threads_represent_same_contact(t, &nt)
                             }) {
+                                let prev_seen = existing.unread.last_seen_id.clone();
+                                let prev_marked_unread = existing.unread.marked_unread;
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                if existing.unread.last_seen_id != prev_seen
+                                    || (incoming_settings_fresh
+                                        && existing.unread.marked_unread != prev_marked_unread)
+                                {
+                                    reconcile_thread_unread_count(&mut self.unread_counts, existing);
+                                    if !self.unread_counts.contains_key(&existing.id) {
+                                        self.reaction_unread_counts.remove(&existing.id);
+                                    }
+                                }
                                 if let Some(until) = settings_muted_until {
                                     existing.presentation.muted = true;
                                     existing.unread.muted = true;
@@ -4962,6 +5052,7 @@ impl ZaloGuiApp {
                     // the background still show as unread.
                     self.reaction_unread_counts.clear();
                     self.notified_msg_ids.clear();
+                    self.add_friend_modal = None;
                     self.unread_counts = unread_counts_from_read_points(&threads);
                     self.user_name = name.clone();
                     self.user_avatar = avatar;
@@ -6640,7 +6731,17 @@ impl ZaloGuiApp {
                             }
                             if let Some(existing) = self.threads.iter_mut().find(|t| t.id == nt.id)
                             {
+                                let prev_seen = existing.unread.last_seen_id.clone();
+                                let prev_marked_unread = existing.unread.marked_unread;
                                 crate::chat::merge_thread_into(existing, nt, true);
+                                if existing.unread.last_seen_id != prev_seen
+                                    || existing.unread.marked_unread != prev_marked_unread
+                                {
+                                    reconcile_thread_unread_count(&mut self.unread_counts, existing);
+                                    if !self.unread_counts.contains_key(&existing.id) {
+                                        self.reaction_unread_counts.remove(&existing.id);
+                                    }
+                                }
                                 if is_pinned {
                                     existing.presentation.pinned = true;
                                 }
@@ -7225,7 +7326,7 @@ impl ZaloGuiApp {
         }
         #[cfg(target_os = "linux")]
         if let Some(tray) = self.tray.as_mut() {
-            tray.set_unread(self.unread_counts.values().sum());
+            tray.set_unread(self.visible_unread_total());
         }
         if !self.app_locked
             && self.app_lock_config.enabled
@@ -7608,7 +7709,8 @@ impl ZaloGuiApp {
             }
             self.last_synced_icon_unread = None;
         }
-        let unread: usize = self.unread_counts.values().chain(self.background_unread.values()).sum();
+        let unread: usize =
+            self.visible_unread_total() + self.background_unread.values().sum::<usize>();
         if self.last_synced_icon_unread == Some(unread) {
             return;
         }
@@ -9003,6 +9105,8 @@ fn detect_windows_os_dark_mode() -> Option<bool> {
 pub(crate) fn advance_thread_read_point(thread: &mut Thread) -> Option<String> {
     let before = thread.unread.last_seen_id.clone();
     thread.unread.read_visible(&thread.messages);
+    thread.unread.marked_unread = false;
+    thread.unread.unread_ids.clear();
     if thread.unread.last_seen_id.is_none() {
         if let Some(last_id) = thread
             .messages
@@ -9096,6 +9200,52 @@ impl TrayMessageAlerts {
     }
 }
 
+pub(super) const MAX_FRIEND_REQUEST_MESSAGE_CHARS: usize = 150;
+pub(super) const FALLBACK_FRIEND_REQUEST_MESSAGE: &str = "Xin chào, kết bạn với mình nhé!";
+
+pub(super) fn clamp_friend_request_message(raw: &str) -> String {
+    raw.chars().take(MAX_FRIEND_REQUEST_MESSAGE_CHARS).collect()
+}
+
+pub(super) fn default_friend_request_message(sender_name: &str) -> String {
+    let name = sender_name.trim();
+    if name.is_empty() {
+        FALLBACK_FRIEND_REQUEST_MESSAGE.to_string()
+    } else {
+        clamp_friend_request_message(&format!(
+            "Xin chào, mình là {name}. Kết bạn với mình nhé!"
+        ))
+    }
+}
+
+pub(super) fn normalize_friend_request_message(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        FALLBACK_FRIEND_REQUEST_MESSAGE.to_string()
+    } else {
+        clamp_friend_request_message(trimmed)
+    }
+}
+
+fn thread_unread_count_from_read_point(thread: &Thread) -> usize {
+    let seen = thread.unread.last_seen_id.as_deref().filter(|s| !s.is_empty());
+    seen.map(|seen| {
+        thread
+            .messages
+            .iter()
+            .filter(|m| {
+                !m.is_outgoing
+                    && m.unread_policy.counts_unread()
+                    && m.kind != crate::message_model::MessageKind::System
+                    && crate::unread::compare_ids(&m.id, seen) == Some(std::cmp::Ordering::Greater)
+            })
+            .count()
+    })
+    .unwrap_or_default()
+    .max(thread.unread.count())
+    .max(usize::from(thread.unread.marked_unread))
+}
+
 /// Count unread messages newer than each thread's read-point, including explicit unread marks.
 ///
 /// Threads without a read-point, and message ids that cannot be ordered against it,
@@ -9104,28 +9254,40 @@ impl TrayMessageAlerts {
 fn unread_counts_from_read_points(threads: &[Thread]) -> HashMap<String, usize> {
     let mut counts = HashMap::new();
     for thread in threads {
-        let seen = thread.unread.last_seen_id.as_deref().filter(|s| !s.is_empty());
-        let unread = seen
-            .map(|seen| {
-                thread
-                    .messages
-                    .iter()
-                    .filter(|m| {
-                        !m.is_outgoing && m.unread_policy.counts_unread()
-                            && m.kind != crate::message_model::MessageKind::System
-                            && crate::unread::compare_ids(&m.id, seen)
-                                == Some(std::cmp::Ordering::Greater)
-                    })
-                    .count()
-            })
-            .unwrap_or_default()
-            .max(thread.unread.count())
-            .max(usize::from(thread.unread.marked_unread));
+        let unread = thread_unread_count_from_read_point(thread);
         if unread > 0 {
             counts.insert(thread.id.clone(), unread);
         }
     }
     counts
+}
+
+fn reconcile_thread_unread_count(counts: &mut HashMap<String, usize>, thread: &Thread) {
+    let unread = thread_unread_count_from_read_point(thread);
+    if unread > 0 {
+        counts.insert(thread.id.clone(), unread);
+    } else {
+        counts.remove(&thread.id);
+    }
+}
+
+fn visible_unread_total_for_threads(
+    threads: &[Thread],
+    unread_counts: &HashMap<String, usize>,
+    hidden_threads: &HashSet<String>,
+) -> usize {
+    threads
+        .iter()
+        .filter(|t| !hidden_threads.contains(&t.id) && !t.presentation.hidden)
+        .map(|t| {
+            unread_counts
+                .get(&t.id)
+                .copied()
+                .unwrap_or(0)
+                .max(t.unread.count())
+                .max(usize::from(t.unread.marked_unread))
+        })
+        .sum()
 }
 
 fn prune_unread_counts_to_threads(counts: &mut HashMap<String, usize>, threads: &[Thread]) {
@@ -9169,6 +9331,116 @@ mod unread_count_tests {
         prune_unread_counts_to_threads(&mut counts, &threads);
 
         assert_eq!(counts, HashMap::from([("live".to_owned(), 1)]));
+    }
+
+    #[test]
+    fn visible_unread_total_excludes_hidden_threads_and_stale_keys() {
+        let mut hidden_presentation = Thread {
+            id: "hidden-pres".into(),
+            ..Default::default()
+        };
+        hidden_presentation.presentation.hidden = true;
+        let hidden_setting = Thread {
+            id: "hidden-setting".into(),
+            ..Default::default()
+        };
+        let visible = Thread {
+            id: "visible".into(),
+            ..Default::default()
+        };
+        let threads = vec![hidden_presentation, hidden_setting, visible];
+        let counts = HashMap::from([
+            ("hidden-pres".to_owned(), 8),
+            ("hidden-setting".to_owned(), 3),
+            ("visible".to_owned(), 2),
+            ("deleted-thread".to_owned(), 5),
+        ]);
+        let hidden_set = HashSet::from(["hidden-setting".to_owned()]);
+
+        assert_eq!(
+            visible_unread_total_for_threads(&threads, &counts, &hidden_set),
+            2
+        );
+    }
+
+    #[test]
+    fn visible_unread_total_is_zero_when_only_hidden_thread_has_unread_messages() {
+        let mut hidden = Thread {
+            id: "4841547138567546281".into(),
+            ..Default::default()
+        };
+        hidden.presentation.hidden = true;
+        let counts = HashMap::from([("4841547138567546281".to_owned(), 8)]);
+        let hidden_set = HashSet::from(["4841547138567546281".to_owned()]);
+
+        assert_eq!(
+            visible_unread_total_for_threads(&[hidden], &counts, &hidden_set),
+            0
+        );
+    }
+
+    #[test]
+    fn reconcile_thread_unread_clears_count_when_read_point_advances_from_another_device() {
+        let thread = Thread {
+            id: "chat-1".into(),
+            messages: vec![ChatMessage {
+                id: "105".into(),
+                is_outgoing: false,
+                ..Default::default()
+            }],
+            unread: crate::unread::UnreadState {
+                last_seen_id: Some("105".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut counts = HashMap::from([("chat-1".to_owned(), 4)]);
+
+        reconcile_thread_unread_count(&mut counts, &thread);
+
+        assert!(counts.is_empty());
+    }
+
+    #[test]
+    fn advance_thread_read_point_clears_manual_unread_flag_without_messages() {
+        let mut thread = Thread {
+            id: "empty-marked".into(),
+            unread: crate::unread::UnreadState {
+                marked_unread: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let _ = advance_thread_read_point(&mut thread);
+
+        assert!(!thread.unread.marked_unread);
+        assert!(!thread.unread.has_badge());
+    }
+
+    #[test]
+    fn friend_request_message_helpers_handle_custom_empty_and_long_text() {
+        assert_eq!(
+            default_friend_request_message("Tuan Nguyen Van"),
+            "Xin chào, mình là Tuan Nguyen Van. Kết bạn với mình nhé!"
+        );
+        assert_eq!(
+            default_friend_request_message("   "),
+            FALLBACK_FRIEND_REQUEST_MESSAGE
+        );
+        assert_eq!(
+            normalize_friend_request_message("   "),
+            FALLBACK_FRIEND_REQUEST_MESSAGE
+        );
+        assert_eq!(
+            normalize_friend_request_message("  Chào bạn, mình bên dự án ABC  "),
+            "Chào bạn, mình bên dự án ABC"
+        );
+        let long = "a".repeat(200);
+        assert_eq!(
+            normalize_friend_request_message(&long).chars().count(),
+            MAX_FRIEND_REQUEST_MESSAGE_CHARS
+        );
     }
 }
 
