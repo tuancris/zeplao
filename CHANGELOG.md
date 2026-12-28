@@ -3,6 +3,12 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.47] - 2026-12-28
+
+### Fixed
+
+- Sửa lỗi không hiện thông báo và không đếm tin chưa đọc trên Windows khi đang mở cửa sổ ZepLao (xem cuộc trò chuyện khác) mà có tin nhắn thời gian thực mới từ người lạ hoặc hội thoại mới chưa có lịch sử trước đó.
+
 ## [1.1.46] - 2026-12-28
 
 ### Fixed

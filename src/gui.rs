@@ -4488,7 +4488,6 @@ impl ZaloGuiApp {
                 GuiEvent::ThreadsUpdated(updates) | GuiEvent::LiveThreadsUpdated(updates) => {
                     let parked = self.is_parked_in_windows_tray();
                     let parked_live = parked && live_delivery;
-                    let mac_live = cfg!(target_os = "macos") && live_delivery;
                     if !parked {
                         ensure_cjk_font(ctx, thread_texts(&updates));
                     }
@@ -4578,7 +4577,11 @@ impl ZaloGuiApp {
                                         );
                                     }
                                 }
-                                let live_without_history = mac_live && was_empty && seen.is_empty();
+                                let live_without_history = should_notify_live_without_history(
+                                    live_delivery,
+                                    was_empty,
+                                    seen.is_empty(),
+                                );
                                 let live_unread = (parked_live || live_without_history).then(|| {
                                     nt.messages
                                         .iter()
@@ -4664,6 +4667,16 @@ impl ZaloGuiApp {
                                                     .collect();
                                             let inc_cnt = notify_items.len();
                                             if inc_cnt > 0 {
+                                                if existing.unread.last_seen_id.is_none() {
+                                                    for (mid, _, _) in &notify_items {
+                                                        if !mid.is_empty() {
+                                                            existing
+                                                                .unread
+                                                                .unread_ids
+                                                                .insert(mid.clone());
+                                                        }
+                                                    }
+                                                }
                                                 *self
                                                     .unread_counts
                                                     .entry(existing.id.clone())
@@ -4807,6 +4820,46 @@ impl ZaloGuiApp {
                                 !update_ids.contains(&t.id)
                                     && crate::chat::threads_represent_same_contact(t, &nt)
                             }) {
+                                let is_thread_muted = crate::unread::is_thread_muted(
+                                    &self.settings.muted_threads,
+                                    existing,
+                                    now_ts,
+                                ) || crate::unread::is_thread_muted(
+                                    &self.settings.muted_threads,
+                                    &nt,
+                                    now_ts,
+                                );
+                                let was_empty = existing.messages.is_empty();
+                                let old_max_ts = existing
+                                    .messages
+                                    .iter()
+                                    .map(|m| m.ts)
+                                    .max()
+                                    .unwrap_or(0);
+                                let old_ids: std::collections::HashSet<String> = existing
+                                    .messages
+                                    .iter()
+                                    .filter(|m| !m.id.is_empty())
+                                    .map(|m| m.id.clone())
+                                    .collect();
+                                let prev_seen_str =
+                                    existing.unread.last_seen_id.as_deref().unwrap_or("").to_owned();
+                                let live_without_history = should_notify_live_without_history(
+                                    live_delivery,
+                                    was_empty,
+                                    prev_seen_str.is_empty(),
+                                );
+                                let live_unread = (parked_live || live_without_history).then(|| {
+                                    nt.messages
+                                        .iter()
+                                        .filter(|m| {
+                                            tray_unread_message(m, &prev_seen_str)
+                                                && (prev_seen_str.is_empty()
+                                                    || !old_ids.contains(&m.id))
+                                        })
+                                        .map(|m| (m.id.clone(), m.sender.clone(), m.text.clone()))
+                                        .collect::<Vec<_>>()
+                                });
                                 let prev_seen = existing.unread.last_seen_id.clone();
                                 let prev_marked_unread = existing.unread.marked_unread;
                                 crate::chat::merge_thread_into(existing, nt, true);
@@ -4829,6 +4882,86 @@ impl ZaloGuiApp {
                                     existing.presentation.muted = false;
                                     existing.unread.muted = false;
                                     existing.unread.muted_until = None;
+                                }
+                                if live_delivery {
+                                    let seen = existing.unread.last_seen_id.as_deref().unwrap_or("");
+                                    let fresh_unread_ids = live_unread.unwrap_or_else(|| {
+                                        collect_fresh_incoming_unread(
+                                            &existing.messages,
+                                            seen,
+                                            &old_ids,
+                                            old_max_ts,
+                                        )
+                                        .into_iter()
+                                        .map(|m| (m.id.clone(), m.sender.clone(), m.text.clone()))
+                                        .collect()
+                                    });
+                                    if !fresh_unread_ids.is_empty()
+                                        && (existing.id != active_tid || !is_focused)
+                                    {
+                                        let notify_items: Vec<(String, String, String)> =
+                                            fresh_unread_ids
+                                                .into_iter()
+                                                .filter(|(mid, _, _)| {
+                                                    self.notified_msg_ids.insert(mid.clone())
+                                                })
+                                                .collect();
+                                        let inc_cnt = notify_items.len();
+                                        if inc_cnt > 0 {
+                                            if existing.unread.last_seen_id.is_none() {
+                                                for (mid, _, _) in &notify_items {
+                                                    if !mid.is_empty() {
+                                                        existing
+                                                            .unread
+                                                            .unread_ids
+                                                            .insert(mid.clone());
+                                                    }
+                                                }
+                                            }
+                                            *self
+                                                .unread_counts
+                                                .entry(existing.id.clone())
+                                                .or_insert(0) += inc_cnt;
+                                            if self.settings.enable_notifications
+                                                && !is_thread_muted
+                                                && !parked
+                                            {
+                                                new_incoming_alert = true;
+                                                if let Some((_, sender_raw, text_raw)) =
+                                                    notify_items.last()
+                                                {
+                                                    let unread_for_thread = self
+                                                        .unread_counts
+                                                        .get(&existing.id)
+                                                        .copied()
+                                                        .unwrap_or(1);
+                                                    let existing_hidden_locked =
+                                                        self.settings.has_hidden_chat_pin()
+                                                            && (self
+                                                                .settings
+                                                                .hidden_threads
+                                                                .contains(&existing.id)
+                                                                || existing.presentation.hidden)
+                                                            && !self
+                                                                .unlocked_hidden_threads
+                                                                .contains(&existing.id);
+                                                    push_thread_chat_notification(
+                                                        existing,
+                                                        sender_raw,
+                                                        text_raw,
+                                                        unread_for_thread,
+                                                        mask_notifications
+                                                            || existing_hidden_locked,
+                                                        &self.sticker_textures,
+                                                        &mut self.loading_stickers,
+                                                        &self.failed_stickers,
+                                                        &mut self.incoming_popup,
+                                                        &mut chat_banners,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             } else if !nt.id.is_empty() && nt.id != "0" {
                                 // Brand-new thread chưa có read-point (#1445): đây là lần
@@ -4859,7 +4992,10 @@ impl ZaloGuiApp {
                                         );
                                     }
                                 }
-                                if seen.is_empty() && !parked_live && !mac_live {
+                                if should_seed_brand_new_thread_without_alert(
+                                    live_delivery,
+                                    seen.is_empty(),
+                                ) {
                                     if !parked {
                                         let _ = advance_thread_read_point(&mut nt);
                                     }
@@ -4884,8 +5020,17 @@ impl ZaloGuiApp {
                                     .collect();
                                 let inc_cnt = unseen_items.len();
                                 if inc_cnt > 0 && (nt.id != active_tid || !is_focused) {
+                                    if nt.unread.last_seen_id.is_none() {
+                                        for (mid, _, _) in &unseen_items {
+                                            if !mid.is_empty() {
+                                                nt.unread.unread_ids.insert(mid.clone());
+                                            }
+                                        }
+                                    }
                                     *self.unread_counts.entry(nt.id.clone()).or_insert(0) +=
                                         inc_cnt;
+                                } else if inc_cnt > 0 && nt.id == active_tid && is_focused {
+                                    let _ = advance_thread_read_point(&mut nt);
                                 }
                                 if self.settings.enable_notifications && !parked
                                     && !is_thread_muted
@@ -9347,6 +9492,21 @@ fn reconcile_thread_unread_count(counts: &mut HashMap<String, usize>, thread: &T
     }
 }
 
+fn should_notify_live_without_history(
+    live_delivery: bool,
+    was_empty: bool,
+    seen_is_empty: bool,
+) -> bool {
+    live_delivery && was_empty && seen_is_empty
+}
+
+fn should_seed_brand_new_thread_without_alert(
+    live_delivery: bool,
+    seen_is_empty: bool,
+) -> bool {
+    seen_is_empty && !live_delivery
+}
+
 fn latest_fresh_outgoing_server_id(
     messages: &[ChatMessage],
     old_ids: &HashSet<String>,
@@ -9809,6 +9969,20 @@ mod unread_count_tests {
             latest_fresh_outgoing_server_id(&msgs, &old_ids).as_deref(),
             Some("8646000015")
         );
+    }
+
+    #[test]
+    fn brand_new_stranger_live_message_is_not_silently_marked_read_on_windows() {
+        // Real-time live message from a brand-new stranger (no prior read-point) must alert
+        // on all platforms (including open Windows window), while non-live history loads seed silently.
+        assert!(!should_seed_brand_new_thread_without_alert(true, true));
+        assert!(should_seed_brand_new_thread_without_alert(false, true));
+        assert!(!should_seed_brand_new_thread_without_alert(false, false));
+
+        // Existing empty contact/stranger stub receiving its first live message must also alert.
+        assert!(should_notify_live_without_history(true, true, true));
+        assert!(!should_notify_live_without_history(false, true, true));
+        assert!(!should_notify_live_without_history(true, false, true));
     }
 }
 
