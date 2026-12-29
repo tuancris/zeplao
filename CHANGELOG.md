@@ -3,6 +3,13 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.48] - 2026-12-29
+
+### Fixed
+
+- Sửa lỗi tin nhắn dài có chứa link/domain bị cắt cụt xuống 95 ký tự (`...`) do `link_title` trùng nội dung tin nhắn bị lọc bỏ phần nội dung chính.
+- Giữ nguyên đầy đủ đoạn văn, dòng trống và `@mention` cho tin nhắn dài kèm liên kết, đồng thời mở rộng độ rộng khung tin nhắn theo chiều rộng văn bản chuẩn.
+
 ## [1.1.47] - 2026-12-28
 
 ### Fixed

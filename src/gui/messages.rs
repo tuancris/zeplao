@@ -873,7 +873,44 @@ pub(super) fn extract_clean_domain(url: &str) -> String {
         .to_string()
 }
 
+fn is_link_field_actually_message_body(
+    text_clean: &str,
+    field_trim: &str,
+    max_card_chars: usize,
+) -> bool {
+    if field_trim.is_empty() || text_clean.is_empty() {
+        return false;
+    }
+    let looks_like_body = field_trim.contains('\n') || field_trim.chars().count() > max_card_chars;
+    looks_like_body
+        && (text_clean == field_trim
+            || text_clean.contains(field_trim)
+            || field_trim.contains(text_clean))
+}
+
+fn link_title_duplicates_caption(link_title: Option<&str>, caption: &str) -> bool {
+    let cap = caption.trim();
+    if cap.is_empty() {
+        return false;
+    }
+    let Some(title) = link_title.map(str::trim).filter(|t| !t.is_empty()) else {
+        return true;
+    };
+    title == cap || cap.contains(title) || title.contains(cap)
+}
+
 pub(super) fn extract_message_link_view(msg: &ChatMessage) -> Option<(String, String, String)> {
+    let raw_text = msg
+        .text
+        .strip_prefix("[Đã thu hồi] ")
+        .unwrap_or(&msg.text)
+        .trim();
+    let text_clean = raw_text
+        .strip_prefix("[Link] ")
+        .or_else(|| raw_text.strip_prefix("[Liên kết] "))
+        .unwrap_or(raw_text)
+        .trim();
+
     if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
         if crate::chat::is_zalo_photo_cdn_url(url) {
             return None;
@@ -881,48 +918,81 @@ pub(super) fn extract_message_link_view(msg: &ChatMessage) -> Option<(String, St
         let desc_trim = msg.link_desc.as_deref().unwrap_or("").trim();
         let title_trim = msg.link_title.as_deref().unwrap_or("").trim();
         let url_base = url.split('?').next().unwrap_or(url);
+        let domain = extract_clean_domain(url);
 
-        let mut kept_lines = Vec::new();
-        for raw_line in msg.text.lines() {
-            let mut line = raw_line.trim().to_string();
-            if let Some(pos) = line.find("http://").or_else(|| line.find("https://")) {
-                let after = &line[pos..];
-                let end = after.find(char::is_whitespace).unwrap_or(after.len());
-                let found = &after[..end];
-                if found == url || found.starts_with(url_base) {
-                    line = format!("{}{}", &line[..pos], &after[end..])
-                        .trim()
-                        .to_string();
+        // Zalo `chat.recommended` often copies the entire long/multiline user message into
+        // `link_title` or `link_desc`. Keep the full message body intact instead of dropping it
+        // and letting the link card truncate it to 95 characters.
+        if is_link_field_actually_message_body(text_clean, title_trim, 95)
+            || is_link_field_actually_message_body(text_clean, desc_trim, 110)
+        {
+            return Some((text_clean.to_string(), url.to_string(), domain));
+        }
+
+        let is_multiline = text_clean.contains('\n');
+        let mut kept_lines: Vec<String> = Vec::new();
+        for raw_line in text_clean.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() {
+                if is_multiline && !kept_lines.is_empty() {
+                    kept_lines.push(String::new());
+                }
+                continue;
+            }
+            let mut line = if is_multiline {
+                raw_line.trim_end().to_string()
+            } else {
+                trimmed.to_string()
+            };
+            if !is_multiline {
+                if let Some(pos) = line.find("http://").or_else(|| line.find("https://")) {
+                    let after = &line[pos..];
+                    let end = after.find(char::is_whitespace).unwrap_or(after.len());
+                    let found = &after[..end];
+                    if found == url || found.starts_with(url_base) {
+                        line = format!("{}{}", &line[..pos], &after[end..])
+                            .trim()
+                            .to_string();
+                    }
                 }
             }
-            if line.is_empty()
-                || line == url
-                || line == title_trim
-                || line == desc_trim
-                || line == "[Chia sẻ]"
-                || line == "[Liên kết]"
-                || (!desc_trim.is_empty() && desc_trim.contains(&line))
-                || (!title_trim.is_empty() && title_trim.contains(&line))
+            let cmp = line.trim();
+            if cmp.is_empty()
+                || cmp == url
+                || cmp == title_trim
+                || cmp == desc_trim
+                || cmp == "[Chia sẻ]"
+                || cmp == "[Liên kết]"
+                || (!is_multiline && !desc_trim.is_empty() && desc_trim.contains(cmp))
+                || (!is_multiline && !title_trim.is_empty() && title_trim.contains(cmp))
             {
                 continue;
             }
             kept_lines.push(line);
         }
+        while kept_lines.last().is_some_and(|l| l.is_empty()) {
+            kept_lines.pop();
+        }
         let user_comment = kept_lines.join("\n").trim().to_string();
-        let domain = extract_clean_domain(url);
         return Some((user_comment, url.to_string(), domain));
     }
-    let text = msg.text.trim();
-    let pos = text.find("https://").or_else(|| text.find("http://"))?;
-    let after = &text[pos..];
+    let pos = text_clean.find("https://").or_else(|| text_clean.find("http://"))?;
+    let after = &text_clean[pos..];
     let end = after.find(char::is_whitespace).unwrap_or(after.len());
     let url = after[..end].trim_end_matches(|c: char| matches!(c, ')' | ']' | ',' | ';' | '>'));
     if url.len() < 10 || crate::chat::is_zalo_photo_cdn_url(url) {
         return None;
     }
-    let caption = format!("{}{}", &text[..pos], &after[end..])
+    let stripped = format!("{}{}", &text_clean[..pos], &after[end..])
         .trim()
         .to_string();
+    let caption = if stripped.is_empty() {
+        String::new()
+    } else if text_clean.contains('\n') || text_clean.chars().count() > 140 {
+        text_clean.to_string()
+    } else {
+        stripped
+    };
     let domain = extract_clean_domain(url);
     Some((caption, url.to_string(), domain))
 }
@@ -2590,10 +2660,17 @@ pub(super) fn render_message_body(
     }
 
     if !caption.is_empty() && caption != url {
-        let caption = crate::chat::text_emoticons_to_emoji(&caption);
-        if let Some(name) =
-            render_chat_markdown_block_opts(ui, &caption, text_col, pal, md.enabled, md.zalo_bold)
-        {
+        let shown_caption = crate::chat::text_emoticons_to_emoji(&caption);
+        if let Some(name) = with_mention_names(msg, &caption, || {
+            render_chat_markdown_block_opts(
+                ui,
+                &shown_caption,
+                text_col,
+                pal,
+                md.enabled,
+                md.zalo_bold,
+            )
+        }) {
             if body_action.is_none() {
                 body_action = Some(BubbleAction::OpenMentionProfile { name });
             }
@@ -2642,6 +2719,8 @@ pub(super) fn render_message_body(
     }
 
     // 3. Bold Title (exact Zalo PC style: no globe icon, no vertical accent bar, no nested border)
+    // Skip when `link_title` just repeats the full message body already rendered above.
+    let show_card_title = !link_title_duplicates_caption(msg.link_title.as_deref(), &caption);
     let header_title = msg
         .link_title
         .as_deref()
@@ -2652,21 +2731,23 @@ pub(super) fn render_message_body(
                 .or_else(|| url.strip_prefix("http://"))
                 .unwrap_or(&url)
         });
-    let title_resp = ui
-        .add(
-            egui::Label::new(
-                RichText::new(truncate_chars(header_title, 95))
-                    .size(13.8)
-                    .color(text_col)
-                    .strong(),
+    if show_card_title {
+        let title_resp = ui
+            .add(
+                egui::Label::new(
+                    RichText::new(truncate_chars(header_title, 95))
+                        .size(13.8)
+                        .color(text_col)
+                        .strong(),
+                )
+                .wrap()
+                .sense(Sense::click()),
             )
-            .wrap()
-            .sense(Sense::click()),
-        )
-        .on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(&url);
-    if title_resp.clicked() {
-        let _ = open_external_url(&url);
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_text(&url);
+        if title_resp.clicked() {
+            let _ = open_external_url(&url);
+        }
     }
 
     // 4. Optional short description (only if concise and distinct)
@@ -5381,10 +5462,14 @@ pub(super) fn render_chat_bubble(
                         || (is_remote && !failed_stickers.contains_key(&key))
                 })
                 .unwrap_or(false);
-            if has_thumb_box {
+            let (cap, url, dom) = extract_message_link_view(msg).unwrap_or_default();
+            let has_long_caption =
+                !is_file_card && (cap.contains('\n') || cap.chars().count() > 140);
+            if has_long_caption {
+                max_text_width.max(0.0)
+            } else if has_thumb_box {
                 max_text_width.min(260.0)
             } else {
-                let (cap, url, dom) = extract_message_link_view(msg).unwrap_or_default();
                 let title = msg
                     .link_title
                     .as_deref()
@@ -7599,4 +7684,49 @@ fn call_card_distinguishes_answered_phone_calls_from_missed_calls() {
     };
     let mlcard = extract_call_card_view(&missed_local).expect("local missed card");
     assert!(mlcard.is_missed_or_failed);
+}
+
+#[test]
+fn long_message_with_link_keeps_full_text_instead_of_truncating_card_title() {
+    let long_body = "Bạn xử lý theo thứ tự dưới đây: đóng đường vào trước, rồi đến khoanh vùng, điều tra, cuối cùng là dựng lại.\n\n1. Đóng đường vào ngay (hrm.sonha.com.vn)\n\nSELECT id, login FROM res_users;";
+    let msg = ChatMessage {
+        text: long_body.into(),
+        link_url: Some("http://hrm.sonha.com.vn".into()),
+        link_title: Some(long_body.into()),
+        link_src: Some("hrm.sonha.com.vn".into()),
+        ..Default::default()
+    };
+    let (caption, url, domain) = extract_message_link_view(&msg).expect("link view");
+    assert_eq!(caption, long_body);
+    assert_eq!(url, "http://hrm.sonha.com.vn");
+    assert_eq!(domain, "hrm.sonha.com.vn");
+    assert!(link_title_duplicates_caption(
+        msg.link_title.as_deref(),
+        &caption
+    ));
+
+    // Prefixed `[Link] ` long message also keeps full body without the prefix.
+    let prefixed = ChatMessage {
+        text: format!("[Link] {long_body}"),
+        link_url: Some("https://hrm.sonha.com.vn/web".into()),
+        link_title: Some(long_body.into()),
+        link_desc: Some("https://hrm.sonha.com.vn/web".into()),
+        ..Default::default()
+    };
+    let (p_cap, _, _) = extract_message_link_view(&prefixed).expect("prefixed link view");
+    assert_eq!(p_cap, long_body);
+
+    // Normal short URL-only share still stays compact with empty caption and distinct card title.
+    let short_share = ChatMessage {
+        text: "[Link] https://hrm.sonha.com.vn/".into(),
+        link_url: Some("https://hrm.sonha.com.vn/".into()),
+        link_title: Some("Odoo".into()),
+        ..Default::default()
+    };
+    let (s_cap, _, _) = extract_message_link_view(&short_share).expect("short link view");
+    assert!(s_cap.is_empty());
+    assert!(!link_title_duplicates_caption(
+        short_share.link_title.as_deref(),
+        &s_cap
+    ));
 }
