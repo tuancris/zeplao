@@ -2909,8 +2909,7 @@ impl CallBridge {
                                     code: last_err_code,
                                     reason: last_err_reason.clone(),
                                 });
-                                let _ = gui_tx_clone.send(GuiEvent::MessageSent {
-                                    client_message_id: String::new(),
+                                let _ = gui_tx_clone.send(GuiEvent::CallLogMessage {
                                     thread_id: partner_id,
                                     text: if is_video {
                                         format!(
@@ -2922,6 +2921,7 @@ impl CallBridge {
                                         )
                                     },
                                     msg_id: format!("call_{}", crate::login::unix_now()),
+                                    is_outgoing: true,
                                 });
                                 ctx_clone.request_repaint();
                                 return;
@@ -3257,15 +3257,15 @@ impl CallBridge {
                                     *guard = None;
                                     let _ = gui_tx_clone
                                         .send(GuiEvent::CallStateChanged("free".into()));
-                                    let _ = gui_tx_clone.send(GuiEvent::MessageSent {
-                                        client_message_id: String::new(),
+                                    let _ = gui_tx_clone.send(GuiEvent::CallLogMessage {
                                         thread_id: partner_id,
                                         text: if was_video {
-                                            "📹 Cuộc gọi video đến (Đã từ chối)".into()
+                                            "📹 Cuộc gọi video đến (0s) — Bạn đã từ chối".into()
                                         } else {
-                                            "📞 Cuộc gọi đến (Đã từ chối)".into()
+                                            "📞 Cuộc gọi đến (0s) — Bạn đã từ chối".into()
                                         },
                                         msg_id: format!("call_{}", crate::login::unix_now()),
+                                        is_outgoing: false,
                                     });
                                 }
                                 drop(guard);
@@ -3593,11 +3593,11 @@ impl CallBridge {
                                     }
                                     (false, false) => format!("📞 Cuộc gọi đến ({duration_sec}s)"),
                                 };
-                                let _ = gui_tx.send(GuiEvent::MessageSent {
-                                    client_message_id: String::new(),
+                                let _ = gui_tx.send(GuiEvent::CallLogMessage {
                                     thread_id: thread_id.clone(),
                                     text: label,
                                     msg_id: format!("call_{}", crate::login::unix_now()),
+                                    is_outgoing: is_caller,
                                 });
                             }
                             let _ = gui_tx.send(GuiEvent::CallStateChanged("free".into()));
@@ -4256,8 +4256,7 @@ impl CallBridge {
                                         reason: reason.into(),
                                     });
                                     if let Some(st) = taken {
-                                        let _ = gui_tx.send(GuiEvent::MessageSent {
-                                            client_message_id: String::new(),
+                                        let _ = gui_tx.send(GuiEvent::CallLogMessage {
                                             thread_id: st.thread_id.clone(),
                                             text: if st.is_video {
                                                 format!("📹 Cuộc gọi video đi (0s) — {reason}")
@@ -4265,6 +4264,7 @@ impl CallBridge {
                                                 format!("📞 Cuộc gọi đi (0s) — {reason}")
                                             },
                                             msg_id: format!("call_{}", crate::login::unix_now()),
+                                            is_outgoing: true,
                                         });
                                     }
                                 }
@@ -4440,11 +4440,11 @@ impl CallBridge {
                                         duration_sec,
                                         answered_elsewhere,
                                     ) {
-                                        let _ = gui_tx.send(GuiEvent::MessageSent {
-                                            client_message_id: String::new(),
+                                        let _ = gui_tx.send(GuiEvent::CallLogMessage {
                                             thread_id: st.thread_id.clone(),
                                             text: label,
                                             msg_id: format!("call_{}", crate::login::unix_now()),
+                                            is_outgoing: st.is_caller,
                                         });
                                     } else {
                                         handled_on_other_device = true;
@@ -4815,22 +4815,19 @@ fn should_synthesize_request_from_answer(
 }
 
 fn local_call_end_label(
-    act: &str,
+    _act: &str,
     is_caller: bool,
     is_connected: bool,
     is_video: bool,
     duration_sec: u64,
-    answered_elsewhere: bool,
+    _answered_elsewhere: bool,
 ) -> Option<String> {
+    // Never synthesize a local missed-call bubble for an unconnected incoming call:
+    // Zalo's server pushes the authoritative `recommened.misscall` / `recommened.calltime`
+    // message, whereas a synthetic `call_<ts>` duplicates it (and previously mis-rendered
+    // as an outgoing missed call).
     if !is_caller && !is_connected {
-        if answered_elsewhere || matches!(act, "end_call" | "group_end_call") {
-            return None;
-        }
-        return Some(if is_video {
-            "📹 Cuộc gọi video nhỡ".to_string()
-        } else {
-            "📞 Cuộc gọi nhỡ".to_string()
-        });
+        return None;
     }
     Some(match (is_caller, is_connected, is_video) {
         (true, _, true) => format!("📹 Cuộc gọi video đi ({duration_sec}s)"),
@@ -4862,7 +4859,7 @@ mod multi_device_call_tests {
     }
 
     #[test]
-    fn end_call_or_answered_elsewhere_never_emits_missed_call_bubble() {
+    fn unconnected_incoming_call_never_emits_synthetic_local_bubble() {
         assert_eq!(
             local_call_end_label("end_call", false, false, false, 0, false),
             None
@@ -4876,16 +4873,20 @@ mod multi_device_call_tests {
             None
         );
         assert_eq!(
-            local_call_end_label("cancel", false, false, false, 0, false).as_deref(),
-            Some("📞 Cuộc gọi nhỡ")
+            local_call_end_label("cancel", false, false, false, 0, false),
+            None
         );
         assert_eq!(
-            local_call_end_label("cancel", false, false, true, 0, false).as_deref(),
-            Some("📹 Cuộc gọi video nhỡ")
+            local_call_end_label("cancel", false, false, true, 0, false),
+            None
         );
         assert_eq!(
             local_call_end_label("end_call", false, true, true, 42, false).as_deref(),
             Some("📹 Cuộc gọi video đến (42s)")
+        );
+        assert_eq!(
+            local_call_end_label("end_call", true, true, false, 15, false).as_deref(),
+            Some("📞 Cuộc gọi đi (15s)")
         );
     }
 }

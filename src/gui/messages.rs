@@ -117,6 +117,7 @@ pub(super) fn extract_call_card_view(msg: &ChatMessage) -> Option<CallCardView> 
     let is_incoming = lower.contains("gọi đến")
         || lower.contains("gọi thoại đến")
         || lower.contains("gọi video đến")
+        || lower.contains("nhỡ")
         || raw == "Bạn bị nhỡ"
         || (!lower.contains("gọi đi")
             && !lower.contains("gọi thoại đi")
@@ -3983,11 +3984,16 @@ pub(super) fn render_video_thumb_block(
     let save_clicked =
         media_save_overlay(ui, img_resp.rect, Id::new(("video_save", &msg.id, msg.ts)));
     ui.add_space(4.0);
-    ui.label(
-        RichText::new(truncate_chars(title_str, 60))
-            .size(12.5)
-            .color(text_col),
-    );
+    let title_resp = ui
+        .add(
+            egui::Label::new(
+                RichText::new(truncate_chars(title_str, 60))
+                    .size(12.5)
+                    .color(text_col),
+            )
+            .sense(Sense::click()),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
     if save_clicked {
         if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
             return Some(BubbleAction::SaveMedia {
@@ -3996,7 +4002,7 @@ pub(super) fn render_video_thumb_block(
             });
         }
     }
-    if img_resp.clicked() {
+    if img_resp.clicked() || title_resp.clicked() {
         if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
             return Some(BubbleAction::OpenVideoPlayer {
                 url: url.to_string(),
@@ -4010,8 +4016,30 @@ pub(super) fn render_video_thumb_block(
     None
 }
 
-/// Video bubble: inline thumbnail (Zalo `link_thumb`, photo CDN, or ffmpeg frame) + play overlay.
-/// Missing ffmpeg or missing thumbnail falls back to the plain clickable card, never a crash.
+pub(super) fn is_likely_video_stream_url(url: &str, link_url: Option<&str>) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let looks_image = lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".png")
+        || lower.ends_with(".webp")
+        || crate::chat::is_zalo_photo_cdn_url(url);
+    if looks_image {
+        return false;
+    }
+    link_url == Some(url)
+        || lower.ends_with(".mp4")
+        || lower.ends_with(".mov")
+        || lower.ends_with(".webm")
+        || lower.ends_with(".mkv")
+        || lower.ends_with(".avi")
+        || lower.contains(".dlmd.me")
+        || lower.contains(".dlfl.vn")
+        || lower.contains("file-stal")
+        || lower.contains("video-stal")
+}
+
+/// Video bubble: inline thumbnail (Zalo `link_thumb`, photo CDN, or native Windows/ffmpeg frame) + play overlay.
+/// Missing thumbnail falls back to a clickable 16:9 video preview card, never a crash.
 #[allow(clippy::too_many_arguments)]
 fn render_video_card(
     ui: &mut egui::Ui,
@@ -4041,6 +4069,7 @@ fn render_video_card(
             !u.is_empty()
                 && (u.starts_with("http://") || u.starts_with("https://"))
                 && !u.to_ascii_lowercase().contains("/renewmedia")
+                && !is_likely_video_stream_url(u, msg.link_url.as_deref())
         })
         .or_else(|| {
             msg.link_url
@@ -4072,8 +4101,11 @@ fn render_video_card(
             );
         }
     }
+    let mut is_thumb_loading = false;
+    let mut fallback_thumb_key = None;
     if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
         let key = video_thumb_key(url);
+        fallback_thumb_key = Some(key.clone());
         if !sticker_textures.contains_key(&key)
             && !failed_stickers.contains_key(&key)
             && loading_stickers.insert(key.clone())
@@ -4085,13 +4117,14 @@ fn render_video_card(
                 });
             }
         }
+        is_thumb_loading = loading_stickers.contains(&key);
         let tex = sticker_textures.get(&key);
         if tex.is_some() {
             crate::gui::mark_texture_used(&key);
         }
         if tex.is_some()
             || (msg.media_size.is_some()
-                && loading_stickers.contains(&key)
+                && is_thumb_loading
                 && !failed_stickers.contains_key(&key))
         {
             return render_video_thumb_block(
@@ -4105,48 +4138,123 @@ fn render_video_card(
             );
         }
     }
-    render_video_fallback_card(ui, msg, &title_str, file_name, text_col, pal)
+    render_video_fallback_card(
+        ui,
+        msg,
+        &title_str,
+        fallback_thumb_key,
+        is_thumb_loading,
+        text_col,
+        pal,
+        max_text_width,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_video_fallback_card(
     ui: &mut egui::Ui,
     msg: &ChatMessage,
     title_str: &str,
-    _file_name: &str,
+    thumb_key: Option<String>,
+    is_thumb_loading: bool,
     text_col: Color32,
     pal: &ThemePalette,
+    max_text_width: f32,
 ) -> Option<BubbleAction> {
     let link_col = if pal.is_dark {
         Color32::from_rgb(97, 175, 239)
     } else {
         pal.primary
     };
-    let (icon, kind_label) = attachment_kind_label(AttachmentKind::Video);
-    ui.label(
-        RichText::new(format!("{icon}  {}", truncate_chars(title_str, 48)))
-            .size(13.8)
-            .color(text_col)
-            .strong(),
+    let card_w = max_text_width.clamp(180.0, 260.0);
+    let card_h = (card_w * 9.0 / 16.0).round();
+    let (rect, box_resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+    let bg = if pal.is_dark {
+        Color32::from_rgb(20, 24, 32)
+    } else {
+        Color32::from_rgb(28, 34, 46)
+    };
+    ui.painter().rect_filled(rect, Rounding::same(8.0), bg);
+    ui.painter().rect_stroke(
+        rect,
+        Rounding::same(8.0),
+        Stroke::new(1.0_f32, pal.border),
     );
-    ui.add_space(2.0);
+    let circle_col = if box_resp.hovered() {
+        pal.primary
+    } else {
+        Color32::from_black_alpha(150)
+    };
+    ui.painter().circle_filled(rect.center(), 23.0, circle_col);
+    ui.painter().circle_stroke(
+        rect.center(),
+        23.0,
+        Stroke::new(1.2_f32, Color32::from_white_alpha(190)),
+    );
+    draw_icon_play(
+        ui.painter(),
+        rect.center() + Vec2::new(2.0, 0.0),
+        20.0,
+        Color32::WHITE,
+    );
+    let hint = if is_thumb_loading {
+        "Đang tạo ảnh xem trước…"
+    } else {
+        "Bấm để xem video"
+    };
+    ui.painter().text(
+        Pos2::new(rect.center().x, rect.bottom() - 14.0),
+        egui::Align2::CENTER_CENTER,
+        hint,
+        FontId::proportional(11.0),
+        Color32::from_white_alpha(205),
+    );
+    let box_resp = box_resp
+        .on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text("Bấm để xem video");
+    let save_clicked = media_save_overlay(ui, rect, Id::new(("video_fb_save", &msg.id, msg.ts)));
+
+    ui.add_space(4.0);
+    let (icon, kind_label) = attachment_kind_label(AttachmentKind::Video);
+    let title_resp = ui
+        .add(
+            egui::Label::new(
+                RichText::new(format!("{icon}  {}", truncate_chars(title_str, 48)))
+                    .size(13.0)
+                    .color(text_col)
+                    .strong(),
+            )
+            .wrap()
+            .sense(Sense::click()),
+        )
+        .on_hover_cursor(CursorIcon::PointingHand);
     let sub_resp = ui
         .add(
             egui::Label::new(
                 RichText::new(format!("{kind_label} · Bấm để xem"))
-                    .size(12.5)
+                    .size(12.0)
                     .color(link_col),
             )
             .sense(Sense::click()),
         )
         .on_hover_cursor(CursorIcon::PointingHand);
-    if sub_resp.clicked() {
+
+    if save_clicked {
+        if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
+            return Some(BubbleAction::SaveMedia {
+                url: url.to_string(),
+                file_name: title_str.to_string(),
+            });
+        }
+    }
+    if box_resp.clicked() || title_resp.clicked() || sub_resp.clicked() {
         if let Some(url) = msg.link_url.as_deref().filter(|u| !u.is_empty()) {
             return Some(BubbleAction::OpenVideoPlayer {
                 url: url.to_string(),
                 title: title_str.to_string(),
                 sender: msg.sender.clone(),
                 time: msg.time.clone(),
-                thumb_key: None,
+                thumb_key,
             });
         }
     }
@@ -7684,6 +7792,28 @@ fn call_card_distinguishes_answered_phone_calls_from_missed_calls() {
     };
     let mlcard = extract_call_card_view(&missed_local).expect("local missed card");
     assert!(mlcard.is_missed_or_failed);
+
+    // Even if a legacy synthetic missed video call row was stored with `is_outgoing = true`,
+    // it must never mis-render as an outgoing "Cuộc gọi video đi / Người nhận không nghe máy".
+    let legacy_missed_video = ChatMessage {
+        text: "📹 Cuộc gọi video nhỡ".into(),
+        is_outgoing: true,
+        ..Default::default()
+    };
+    let lmvcard = extract_call_card_view(&legacy_missed_video).expect("legacy missed video card");
+    assert!(lmvcard.is_video);
+    assert!(lmvcard.is_missed_or_failed);
+    assert_eq!(lmvcard.title, "Bạn bị nhỡ");
+}
+
+#[test]
+fn video_stream_url_is_not_treated_as_image_thumbnail() {
+    let mp4_file_url = "https://file-stal-22.dlfl.vn/gr/085b8fcae2504e0e1741/2aOboRMg8Qha3Onk8LIjJDRevhAIf06egxqxRvKi";
+    assert!(is_likely_video_stream_url(mp4_file_url, Some(mp4_file_url)));
+    let dlmd_url = "https://video-stal-11.dlmd.me/gr/fd39b4b2f4f25bac02e3/2aOboRMtG2OWoLBUxxx67bztRqxImWSYIe4ODia0";
+    assert!(is_likely_video_stream_url(dlmd_url, Some(dlmd_url)));
+    let photo_thumb = "https://photo-stal-28.zdn.vn/gr/36690a8a5ecaf194a8db/2aOboRMtFO3UhmfPBM0anHbj8sGSMIJTsRnJuA7M.jpg";
+    assert!(!is_likely_video_stream_url(photo_thumb, Some(dlmd_url)));
 }
 
 #[test]

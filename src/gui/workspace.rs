@@ -8081,54 +8081,49 @@ impl ZaloGuiApp {
                                         crate::storage_manager::MediaCategory::Videos,
                                     )
                                     .join(format!("zlite_video_{hash}.mp4"));
-                                    let is_cached = temp_path.exists()
-                                        && std::fs::metadata(&temp_path).map(|m| m.len() > 0).unwrap_or(false);
-                                    let cached_path = if is_cached { Some(temp_path.clone()) } else { None };
-
-                                    self.video_player = Some(VideoPlayerModal {
-                                        url: url.clone(),
-                                        title,
-                                        sender,
-                                        time,
-                                        thumb_key,
-                                        is_downloaded: is_cached,
-                                        is_downloading: !is_cached,
-                                        play_on_download: !is_cached,
-                                        cached_path,
-                                    });
+                                    let is_cached = temp_path.is_file()
+                                        && std::fs::metadata(&temp_path)
+                                            .map(|m| m.len() > 0)
+                                            .unwrap_or(false);
 
                                     if is_cached {
-                                        let _ = open_external_url(temp_path.to_str().unwrap_or(&url));
-                                        self.show_toast("🎬 Đang phát video bằng Windows Media Player…");
-                                    } else if !url.is_empty()
-                                        && (url.starts_with("http://") || url.starts_with("https://"))
-                                    {
-                                        self.show_toast("⏳ Đang tải video để phát…");
-                                        let url_clone = url.clone();
-                                        let target_path = temp_path;
-                                        std::thread::spawn(move || {
-                                            let rt = tokio::runtime::Builder::new_current_thread()
-                                                .enable_all()
-                                                .build();
-                                            if let Ok(rt) = rt {
-                                                rt.block_on(async {
-                                                    let client = reqwest::Client::builder()
-                                                        .timeout(std::time::Duration::from_secs(60))
-                                                        .build();
-                                                    if let Ok(client) = client {
-                                                        if let Ok(resp) = client.get(&url_clone).send().await {
-                                                            if resp.status().is_success() {
-                                                                if let Ok(bytes) = resp.bytes().await {
-                                                                    if !bytes.is_empty() {
-                                                                        let _ = std::fs::write(&target_path, &bytes);
-                                                                    }
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                });
+                                        // 1-click instant playback when video is already cached.
+                                        match open_external_url(temp_path.to_str().unwrap_or(&url)) {
+                                            Ok(()) => {
+                                                self.show_toast("🎬 Đang phát video…");
                                             }
+                                            Err(err) => {
+                                                self.show_toast(format!(
+                                                    "⚠️ Không mở được trình phát video: {err}"
+                                                ));
+                                            }
+                                        }
+                                    } else {
+                                        let vthumb_key = thumb_key
+                                            .clone()
+                                            .unwrap_or_else(|| crate::gui::messages::video_thumb_key(&url));
+                                        self.video_player = Some(VideoPlayerModal {
+                                            url: url.clone(),
+                                            title,
+                                            sender,
+                                            time,
+                                            thumb_key: Some(vthumb_key.clone()),
+                                            is_downloaded: false,
+                                            is_downloading: true,
+                                            play_on_download: true,
+                                            cached_path: None,
+                                            downloaded_bytes: 0,
+                                            total_bytes: None,
+                                            download_error: None,
                                         });
+                                        self.show_toast("⏳ Đang tải video để phát…");
+                                        if let Some(tx) = WORKER_TX.get() {
+                                            let _ = tx.send(WorkerCmd::DownloadVideoForPlay {
+                                                url,
+                                                uin: self.user_uin.clone(),
+                                                thumb_key: vthumb_key,
+                                            });
+                                        }
                                     }
                                 }
                                 BubbleAction::DownloadFile { url, file_name, open_after } => {

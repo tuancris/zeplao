@@ -766,6 +766,27 @@ pub enum GuiEvent {
         text: String,
         msg_id: String,
     },
+    CallLogMessage {
+        thread_id: String,
+        text: String,
+        msg_id: String,
+        is_outgoing: bool,
+    },
+    VideoDownloadProgress {
+        url: String,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    VideoDownloadReady {
+        url: String,
+        path: std::path::PathBuf,
+        thumb_key: Option<String>,
+        thumb_image: Option<egui::ColorImage>,
+    },
+    VideoDownloadFailed {
+        url: String,
+        error: String,
+    },
     StickerSent {
         client_message_id: String,
         thread_id: String,
@@ -1300,6 +1321,9 @@ pub(crate) struct VideoPlayerModal {
     pub is_downloading: bool,
     pub play_on_download: bool,
     pub cached_path: Option<std::path::PathBuf>,
+    pub downloaded_bytes: u64,
+    pub total_bytes: Option<u64>,
+    pub download_error: Option<String>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FeedModalTab {
@@ -5321,6 +5345,100 @@ impl ZaloGuiApp {
                         }
                     }
                     self.status_msg = format!("Đã gửi tin nhắn lúc {}", crate::ui::clock());
+                }
+                GuiEvent::CallLogMessage {
+                    thread_id,
+                    text,
+                    msg_id,
+                    is_outgoing,
+                } => {
+                    if let Some(t) = self.threads.iter_mut().find(|t| t.id == thread_id) {
+                        t.preview = text.clone();
+                        let now = crate::ui::clock();
+                        t.time = now.clone();
+                        let sender = if is_outgoing {
+                            "Tôi".into()
+                        } else {
+                            t.name.clone()
+                        };
+                        merge_sent_message(
+                            t,
+                            ChatMessage {
+                                id: msg_id,
+                                sender,
+                                text,
+                                time: now,
+                                is_outgoing,
+                                ts: (crate::login::unix_now() * 1000) as i64,
+                                ..Default::default()
+                            },
+                        );
+                        self.persist_threads_async();
+                    }
+                    ctx.request_repaint();
+                }
+                GuiEvent::VideoDownloadProgress {
+                    url,
+                    downloaded,
+                    total,
+                } => {
+                    if let Some(vp) = self.video_player.as_mut() {
+                        if vp.url == url {
+                            vp.downloaded_bytes = downloaded;
+                            vp.total_bytes = total;
+                            vp.is_downloading = true;
+                            vp.download_error = None;
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                GuiEvent::VideoDownloadReady {
+                    url,
+                    path,
+                    thumb_key,
+                    thumb_image,
+                } => {
+                    if let (Some(key), Some(image)) = (thumb_key, thumb_image) {
+                        self.failed_stickers.remove(&key);
+                        self.loading_stickers.remove(&key);
+                        push_pending_texture_upload(&mut self.pending_texture_uploads, key, image);
+                    }
+                    let mut should_launch = false;
+                    if let Some(vp) = self.video_player.as_mut() {
+                        if vp.url == url {
+                            vp.cached_path = Some(path.clone());
+                            vp.is_downloaded = true;
+                            vp.is_downloading = false;
+                            vp.download_error = None;
+                            if vp.play_on_download {
+                                vp.play_on_download = false;
+                                should_launch = true;
+                            }
+                        }
+                    }
+                    if should_launch {
+                        match messages::open_external_url(path.to_str().unwrap_or(&url)) {
+                            Ok(()) => {
+                                self.video_player = None;
+                                self.show_toast("🎬 Đang phát video…");
+                            }
+                            Err(err) => {
+                                self.show_toast(format!("⚠️ Không mở được trình phát video: {err}"));
+                            }
+                        }
+                    }
+                    ctx.request_repaint();
+                }
+                GuiEvent::VideoDownloadFailed { url, error } => {
+                    if let Some(vp) = self.video_player.as_mut() {
+                        if vp.url == url {
+                            vp.is_downloading = false;
+                            vp.play_on_download = false;
+                            vp.download_error = Some(error.clone());
+                        }
+                    }
+                    self.show_toast(format!("⚠️ Không tải được video: {error}"));
+                    ctx.request_repaint();
                 }
                 GuiEvent::StickerSent {
                     client_message_id,

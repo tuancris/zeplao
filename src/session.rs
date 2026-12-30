@@ -670,19 +670,26 @@ pub fn redact_proxy_url(raw: &str) -> String {
     trimmed.to_string()
 }
 
-fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> {
+fn build_http_client_with_timeout(
+    jar: &Arc<Jar>,
+    proxy_url: Option<&str>,
+    total_timeout: Option<std::time::Duration>,
+) -> Result<Client> {
     let mut default_headers = HeaderMap::new();
     default_headers.insert(REFERER, HeaderValue::from_static("https://chat.zalo.me/"));
     default_headers.insert(ORIGIN, HeaderValue::from_static("https://chat.zalo.me"));
     let mut builder = Client::builder()
         .cookie_provider(Arc::clone(jar))
         .default_headers(default_headers)
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .timeout(std::time::Duration::from_secs(35))
+        .connect_timeout(std::time::Duration::from_secs(15))
+        .read_timeout(std::time::Duration::from_secs(60))
         .user_agent(
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 \
              (KHTML, like Gecko) ZaloPC/26.10.11 Chrome/122.0.0.0 Electron/29.0.0 Safari/537.36",
         );
+    if let Some(t) = total_timeout {
+        builder = builder.timeout(t);
+    }
     if let Some(raw_proxy) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
         if let Some(norm) = normalize_proxy_url(raw_proxy)? {
             let mut proxy = reqwest::Proxy::all(&norm)?;
@@ -697,6 +704,10 @@ fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> 
         }
     }
     Ok(builder.build()?)
+}
+
+fn build_http_client(jar: &Arc<Jar>, proxy_url: Option<&str>) -> Result<Client> {
+    build_http_client_with_timeout(jar, proxy_url, Some(std::time::Duration::from_secs(35)))
 }
 
 /// `error_code` values Zalo answers when the stored credentials are no longer usable.
@@ -838,6 +849,13 @@ impl Session {
 
     /// Configure or clear the HTTP/HTTPS/SOCKS5 proxy for this session, rebuilding the underlying
     /// `reqwest::Client` while preserving all session cookies (`zpw_sek`, #64).
+    /// Build a streaming HTTP client sharing session cookies, headers, and proxy with
+    /// no total request timeout so large video/media files do not abort mid-download.
+    pub fn media_download_client(&self) -> Client {
+        build_http_client_with_timeout(&self.jar, self.proxy_url.as_deref(), None)
+            .unwrap_or_else(|_| self.http.clone())
+    }
+
     pub fn set_proxy(&mut self, proxy_url: Option<&str>) -> Result<Option<String>> {
         let norm = match proxy_url {
             Some(raw) => normalize_proxy_url(raw)?,

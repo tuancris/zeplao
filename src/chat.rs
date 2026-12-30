@@ -10008,8 +10008,13 @@ fn parse_chat_message(it: &Value) -> Option<ChatMessage> {
 
     if is_video_msg && sticker_meta.is_none() {
         link_src = Some("Video Zalo".to_string());
-        if link_thumb.is_none() {
-            link_thumb = link_url.clone();
+        // Never copy the `.mp4` stream URL into `link_thumb`: leave `link_thumb` as `None`
+        // when Zalo did not supply an image thumbnail so the GUI extracts a real video frame.
+        if link_thumb
+            .as_deref()
+            .is_some_and(|t| link_url.as_deref() == Some(t) && !is_zalo_photo_cdn_url(t))
+        {
+            link_thumb = None;
         }
         let is_raw_token_title = link_title.as_deref().is_some_and(|t| {
             t.len() > 20 && !t.contains(' ') && !t.contains('.')

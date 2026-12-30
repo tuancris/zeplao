@@ -859,6 +859,11 @@ pub enum WorkerCmd {
         key: String,
         url: String,
     },
+    DownloadVideoForPlay {
+        url: String,
+        uin: String,
+        thumb_key: String,
+    },
     SendSeen {
         thread_id: String,
         is_group: bool,
@@ -6280,9 +6285,80 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                             let gui_tx_clone = gui_tx.clone();
                             let ctx_clone = egui_ctx.clone();
                             tokio::spawn(async move {
-                                // No ffmpeg -> no thumbnail, no crash: the bubble
-                                // keeps its fallback card below.
-                                if !crate::media::is_ffmpeg_available() {
+                                let (client, uin) = {
+                                    let s = session_clone.lock().await;
+                                    let u = s
+                                        .login
+                                        .as_ref()
+                                        .map(|l| l.uin.clone())
+                                        .unwrap_or_default();
+                                    (s.media_download_client(), u)
+                                };
+                                let video_dir = crate::storage_manager::ensure_media_category_dir(
+                                    &uin,
+                                    crate::storage_manager::MediaCategory::Videos,
+                                );
+                                let hash = crate::crypto::md5_hex(&url);
+                                let thumb_disk = video_dir.join(format!("thumb_{hash}.png"));
+                                let cached_video = video_dir.join(format!("zlite_video_{hash}.mp4"));
+
+                                // 1. Instant disk cache hit for previously extracted video thumbnail.
+                                if thumb_disk.is_file() {
+                                    let td = thumb_disk.clone();
+                                    if let Ok(Some(rgba)) = tokio::task::spawn_blocking(move || {
+                                        std::fs::read(&td)
+                                            .ok()
+                                            .and_then(|b| image::load_from_memory(&b).ok())
+                                            .map(|d| d.to_rgba8())
+                                    })
+                                    .await
+                                    {
+                                        let size = [rgba.width() as usize, rgba.height() as usize];
+                                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                                            size,
+                                            rgba.as_flat_samples().as_slice(),
+                                        );
+                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
+                                            key,
+                                            image: color_img,
+                                        });
+                                        ctx_clone.request_repaint();
+                                        return;
+                                    }
+                                }
+
+                                // 2. Extract directly from already-cached video on disk (zero network).
+                                if cached_video.is_file()
+                                    && std::fs::metadata(&cached_video)
+                                        .map(|m| m.len() > 0)
+                                        .unwrap_or(false)
+                                {
+                                    let vp = cached_video.clone();
+                                    let td = thumb_disk.clone();
+                                    if let Ok(Some(rgba)) = tokio::task::spawn_blocking(move || {
+                                        let img = extract_video_thumbnail_from_path(&vp)?;
+                                        let _ = img.save(&td);
+                                        Some(img)
+                                    })
+                                    .await
+                                    {
+                                        let size = [rgba.width() as usize, rgba.height() as usize];
+                                        let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                                            size,
+                                            rgba.as_flat_samples().as_slice(),
+                                        );
+                                        let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
+                                            key,
+                                            image: color_img,
+                                        });
+                                        ctx_clone.request_repaint();
+                                        return;
+                                    }
+                                }
+
+                                // If neither native Windows Shell thumbnailer nor ffmpeg is available,
+                                // skip downloading bytes that we cannot decode.
+                                if !cfg!(windows) && !crate::media::is_ffmpeg_available() {
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
                                         permanent: false,
@@ -6290,16 +6366,51 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     ctx_clone.request_repaint();
                                     return;
                                 }
-                                let bytes = {
-                                    let client = { session_clone.lock().await.clone().http };
-                                    match client.get(&url).send().await {
-                                        Ok(resp) if resp.status().is_success() => {
-                                            resp.bytes().await.ok().map(|b| b.to_vec())
-                                        }
-                                        _ => None,
+
+                                // 3. Probe size via HEAD: small/medium videos (<= 25 MB) are cached
+                                //    atomically to disk so clicking Play is instant; larger videos
+                                //    fetch a 4 MB prefix probe for faststart MP4 thumbnails.
+                                const FULL_CACHE_MAX_BYTES: u64 = 25 * 1024 * 1024;
+                                const PREFIX_PROBE_BYTES: u64 = 4 * 1024 * 1024;
+                                let head_len = client
+                                    .head(&url)
+                                    .timeout(Duration::from_secs(10))
+                                    .send()
+                                    .await
+                                    .ok()
+                                    .filter(|r| r.status().is_success())
+                                    .and_then(|r| r.content_length());
+
+                                let sample_path = if head_len.is_some_and(|n| n > FULL_CACHE_MAX_BYTES) {
+                                    let probe = video_dir.join(format!("probe_{hash}.mp4"));
+                                    match stream_url_to_file_atomic(
+                                        &client,
+                                        &url,
+                                        &probe,
+                                        Some(PREFIX_PROBE_BYTES),
+                                        |_, _| {},
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => Some((probe, true)),
+                                        Err(_) => None,
+                                    }
+                                } else {
+                                    match stream_url_to_file_atomic(
+                                        &client,
+                                        &url,
+                                        &cached_video,
+                                        Some(FULL_CACHE_MAX_BYTES),
+                                        |_, _| {},
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => Some((cached_video.clone(), false)),
+                                        Err(_) => None,
                                     }
                                 };
-                                let Some(bytes) = bytes else {
+
+                                let Some((path_for_thumb, remove_after)) = sample_path else {
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
                                         permanent: false,
@@ -6307,12 +6418,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     ctx_clone.request_repaint();
                                     return;
                                 };
+
+                                let td = thumb_disk.clone();
                                 let frame = tokio::task::spawn_blocking(move || {
-                                    extract_first_video_frame(&bytes)
+                                    let img = extract_video_thumbnail_from_path(&path_for_thumb);
+                                    if let Some(ref rgba) = img {
+                                        let _ = rgba.save(&td);
+                                    }
+                                    if remove_after {
+                                        let _ = std::fs::remove_file(&path_for_thumb);
+                                    }
+                                    img
                                 })
                                 .await
                                 .ok()
                                 .flatten();
+
                                 let Some(rgba) = frame else {
                                     let _ = gui_tx_clone.send(GuiEvent::StickerImageFailed {
                                         key,
@@ -6330,6 +6451,98 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                 let _ = gui_tx_clone.send(GuiEvent::StickerImageReady {
                                     key,
                                     image: color_img,
+                                });
+                                ctx_clone.request_repaint();
+                            });
+                        }
+                        WorkerCmd::DownloadVideoForPlay {
+                            url,
+                            uin,
+                            thumb_key,
+                        } => {
+                            let session_clone = session.clone();
+                            let gui_tx_clone = gui_tx.clone();
+                            let ctx_clone = egui_ctx.clone();
+                            tokio::spawn(async move {
+                                let client = { session_clone.lock().await.media_download_client() };
+                                let video_dir = crate::storage_manager::ensure_media_category_dir(
+                                    &uin,
+                                    crate::storage_manager::MediaCategory::Videos,
+                                );
+                                let hash = crate::crypto::md5_hex(&url);
+                                let target_path = video_dir.join(format!("zlite_video_{hash}.mp4"));
+                                let thumb_disk = video_dir.join(format!("thumb_{hash}.png"));
+
+                                let already_cached = target_path.is_file()
+                                    && std::fs::metadata(&target_path)
+                                        .map(|m| m.len() > 0)
+                                        .unwrap_or(false);
+
+                                if !already_cached {
+                                    let url_p = url.clone();
+                                    let tx_p = gui_tx_clone.clone();
+                                    let ctx_p = ctx_clone.clone();
+                                    let mut last_emit = std::time::Instant::now()
+                                        .checked_sub(Duration::from_secs(1))
+                                        .unwrap_or_else(std::time::Instant::now);
+                                    if let Err(err) = stream_url_to_file_atomic(
+                                        &client,
+                                        &url,
+                                        &target_path,
+                                        None,
+                                        |downloaded, total| {
+                                            if last_emit.elapsed() >= Duration::from_millis(160) {
+                                                last_emit = std::time::Instant::now();
+                                                let _ = tx_p.send(GuiEvent::VideoDownloadProgress {
+                                                    url: url_p.clone(),
+                                                    downloaded,
+                                                    total,
+                                                });
+                                                ctx_p.request_repaint();
+                                            }
+                                        },
+                                    )
+                                    .await
+                                    {
+                                        let _ = gui_tx_clone.send(GuiEvent::VideoDownloadFailed {
+                                            url,
+                                            error: err,
+                                        });
+                                        ctx_clone.request_repaint();
+                                        return;
+                                    }
+                                }
+
+                                // Also generate/cache thumbnail from the downloaded video so the
+                                // chat bubble gets its preview image immediately.
+                                let tp = target_path.clone();
+                                let td = thumb_disk.clone();
+                                let thumb_image = tokio::task::spawn_blocking(move || {
+                                    let rgba = if td.is_file() {
+                                        std::fs::read(&td)
+                                            .ok()
+                                            .and_then(|b| image::load_from_memory(&b).ok())
+                                            .map(|d| d.to_rgba8())
+                                    } else {
+                                        let img = extract_video_thumbnail_from_path(&tp)?;
+                                        let _ = img.save(&td);
+                                        Some(img)
+                                    }?;
+                                    let size = [rgba.width() as usize, rgba.height() as usize];
+                                    Some(egui::ColorImage::from_rgba_unmultiplied(
+                                        size,
+                                        rgba.as_flat_samples().as_slice(),
+                                    ))
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+
+                                let _ = gui_tx_clone.send(GuiEvent::VideoDownloadReady {
+                                    url,
+                                    path: target_path,
+                                    thumb_key: (!thumb_key.is_empty()).then_some(thumb_key),
+                                    thumb_image,
                                 });
                                 ctx_clone.request_repaint();
                             });
@@ -7089,6 +7302,209 @@ fn transcode_pipe_to_png_with_ffmpeg(bytes: &[u8], vf: Option<&str>) -> Option<V
     Some(out.stdout)
 }
 
+/// Stream an HTTP media URL to `dest` via a `.part` temp file and rename atomically on finish.
+/// When `max_bytes` is `Some(limit)` and `Range` is needed for a large file probe, sends
+/// `Range: bytes=0-<limit-1>` and stops cleanly once `limit` bytes are written.
+async fn stream_url_to_file_atomic<F>(
+    client: &reqwest::Client,
+    url: &str,
+    dest: &std::path::Path,
+    max_bytes: Option<u64>,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64, Option<u64>),
+{
+    use std::io::Write;
+    let mut req = client.get(url);
+    if let Some(limit) = max_bytes {
+        req = req.header(reqwest::header::RANGE, format!("bytes=0-{}", limit.saturating_sub(1)));
+    }
+    let mut resp = req
+        .send()
+        .await
+        .map_err(|e| format!("Lỗi kết nối máy chủ video: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("Máy chủ trả mã HTTP {}", resp.status().as_u16()));
+    }
+    let total = resp.content_length();
+    if let Some(parent) = dest.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let part_path = dest.with_extension(format!(
+        "mp4.part.{}",
+        crate::login::unix_now()
+    ));
+    let mut file = std::fs::File::create(&part_path)
+        .map_err(|e| format!("Không tạo được tệp tạm video: {e}"))?;
+    let mut written: u64 = 0;
+    on_progress(0, total);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&part_path);
+            format!("Lỗi khi tải dữ liệu video: {e}")
+        })?
+    {
+        if chunk.is_empty() {
+            continue;
+        }
+        let slice = if let Some(limit) = max_bytes {
+            let remain = limit.saturating_sub(written) as usize;
+            if remain == 0 {
+                break;
+            }
+            &chunk[..chunk.len().min(remain)]
+        } else {
+            &chunk[..]
+        };
+        file.write_all(slice).map_err(|e| {
+            let _ = std::fs::remove_file(&part_path);
+            format!("Không ghi được dữ liệu video: {e}")
+        })?;
+        written += slice.len() as u64;
+        on_progress(written, total);
+        if max_bytes.is_some_and(|limit| written >= limit) {
+            break;
+        }
+    }
+    drop(file);
+    if written == 0 {
+        let _ = std::fs::remove_file(&part_path);
+        return Err("Tệp video tải về bị trống".into());
+    }
+    if dest.exists() {
+        let _ = std::fs::remove_file(dest);
+    }
+    std::fs::rename(&part_path, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&part_path);
+        format!("Không lưu được tệp video vào bộ nhớ đệm: {e}")
+    })?;
+    Ok(())
+}
+
+/// Extract a video preview frame from a local file:
+/// - On Windows: uses the built-in Windows Shell / Media Foundation thumbnailer (`IShellItemImageFactory`)
+///   so video previews work out of the box with zero `ffmpeg` dependency.
+/// - Fallback (and non-Windows): uses `ffmpeg` when available.
+pub(crate) fn extract_video_thumbnail_from_path(
+    path: &std::path::Path,
+) -> Option<image::RgbaImage> {
+    #[cfg(windows)]
+    if let Some(img) = extract_video_thumbnail_windows(path, 480) {
+        return Some(img);
+    }
+    if crate::media::is_ffmpeg_available() {
+        if let Ok(bytes) = std::fs::read(path) {
+            return extract_first_video_frame(&bytes);
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn extract_video_thumbnail_windows(
+    path: &std::path::Path,
+    max_dim: i32,
+) -> Option<image::RgbaImage> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::SIZE;
+    use windows::Win32::Graphics::Gdi::{
+        BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DeleteObject, GetDC,
+        GetDIBits, GetObjectW, ReleaseDC,
+    };
+    use windows::Win32::System::Com::{
+        CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    };
+    use windows::Win32::UI::Shell::{
+        IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_BIGGERSIZEOK,
+        SIIGBF_THUMBNAILONLY,
+    };
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let clean_str = abs.to_string_lossy();
+    let shell_path = clean_str
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&clean_str);
+    let wide_path = HSTRING::from(shell_path);
+
+    unsafe {
+        let com_hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _com = ComGuard(com_hr.is_ok());
+
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(&wide_path, None).ok()?;
+        let hbmp = factory
+            .GetImage(
+                SIZE {
+                    cx: max_dim,
+                    cy: max_dim,
+                },
+                SIIGBF_THUMBNAILONLY | SIIGBF_BIGGERSIZEOK,
+            )
+            .ok()?;
+
+        let mut bm = BITMAP::default();
+        let got_obj = GetObjectW(
+            hbmp,
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&mut bm as *mut BITMAP).cast()),
+        );
+        if got_obj == 0 || bm.bmWidth <= 2 || bm.bmHeight <= 2 {
+            let _ = DeleteObject(hbmp);
+            return None;
+        }
+        let w = bm.bmWidth as usize;
+        let h = bm.bmHeight as usize;
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: bm.bmWidth,
+                biHeight: -bm.bmHeight, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut pixels = vec![0u8; w.checked_mul(h)?.checked_mul(4)?];
+        let hdc = GetDC(None);
+        let lines = GetDIBits(
+            hdc,
+            hbmp,
+            0,
+            h as u32,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+        ReleaseDC(None, hdc);
+        let _ = DeleteObject(hbmp);
+        if lines == 0 {
+            return None;
+        }
+        for px in pixels.chunks_exact_mut(4) {
+            px.swap(0, 2); // BGRA -> RGBA
+            px[3] = 255;
+        }
+        image::RgbaImage::from_raw(w as u32, h as u32, pixels)
+    }
+}
+
 fn extract_first_video_frame(bytes: &[u8]) -> Option<image::RgbaImage> {
     // Lấy kích thước frame đã scale trực tiếp từ header PNG của ffmpeg
     // (image2pipe + png): không còn lệch 480x360 vs 320x240 (#4226).
@@ -7176,5 +7592,104 @@ pub(crate) fn capture_screen_interactive(gui_tx: crate::gui::GuiTx, ctx: egui::C
             "Đã huỷ chụp màn hình".into(),
         ));
         ctx.request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod video_download_and_thumb_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    #[test]
+    fn stream_url_to_file_atomic_streams_cleanly_and_supports_range_cap() {
+        let payload = vec![0xAB_u8; 64 * 1024];
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let body_clone = payload.clone();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&req_buf[..n]);
+                let is_range = req_str.to_ascii_lowercase().contains("range: bytes=0-4095");
+                let out = if is_range {
+                    &body_clone[..4096]
+                } else {
+                    &body_clone[..]
+                };
+                let status = if is_range { "206 Partial Content" } else { "200 OK" };
+                let header = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    out.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(out);
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zeplao_vid_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let full_dest = tmp_dir.join("full.mp4");
+        let probe_dest = tmp_dir.join("probe.mp4");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/test.mp4");
+
+        let mut progress_hits = 0usize;
+        rt.block_on(stream_url_to_file_atomic(
+            &client,
+            &url,
+            &full_dest,
+            None,
+            |_, _| progress_hits += 1,
+        ))
+        .expect("full atomic download");
+        assert!(progress_hits >= 2);
+        assert_eq!(std::fs::read(&full_dest).unwrap(), payload);
+
+        rt.block_on(stream_url_to_file_atomic(
+            &client,
+            &url,
+            &probe_dest,
+            Some(4096),
+            |_, _| {},
+        ))
+        .expect("range probe download");
+        assert_eq!(std::fs::read(&probe_dest).unwrap().len(), 4096);
+
+        let leftover_parts: Vec<_> = std::fs::read_dir(&tmp_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".part"))
+            .collect();
+        assert!(leftover_parts.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = srv.join();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_shell_extracts_real_thumbnail_when_sample_mp4_is_provided() {
+        let Ok(sample) = std::env::var("ZEPLAO_TEST_MP4_PATH") else {
+            return;
+        };
+        let path = std::path::PathBuf::from(sample);
+        let img = extract_video_thumbnail_from_path(&path)
+            .expect("Windows IShellItemImageFactory should decode MP4 thumbnail");
+        assert!(img.width() >= 32 && img.height() >= 32);
+        let has_non_black = img.pixels().any(|p| p[0] > 8 || p[1] > 8 || p[2] > 8);
+        assert!(has_non_black, "decoded video frame should not be all black");
     }
 }

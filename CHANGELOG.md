@@ -3,6 +3,14 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.49] - 2026-12-30
+
+### Fixed
+
+- Sửa lỗi cuộc gọi đến bị nhỡ lại hiện thêm một bong bóng giả bên phải kiểu **Cuộc gọi video đi / Người nhận không nghe máy** dù người dùng không hề gọi lại; tách riêng `GuiEvent::CallLogMessage` để giữ đúng chiều cuộc gọi và không xóa bản nháp đang soạn.
+- Sửa lỗi video gửi dạng tệp `.mp4` không hiển thị ảnh xem trước (trích xuất thumbnail trực tiếp bằng Windows Shell `IShellItemImageFactory`, không cần `ffmpeg`, có lưu cache trên đĩa và không gán nhầm URL `.mp4` vào `link_thumb`).
+- Sửa luồng phát video khi bấm xem: toàn bộ khung video 16:9 và tên tệp đều bấm được, phát ngay trong 1 lần bấm khi đã cache, tải streaming không giới hạn timeout 60 giây (kèm tiến độ %/MB, ghi tệp nguyên tử `.part`, nút **Xem ngay** và nút **Thử tải lại** khi có lỗi).
+
 ## [1.1.48] - 2026-12-29
 
 ### Fixed
