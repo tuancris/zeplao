@@ -11350,6 +11350,7 @@ impl ZaloGuiApp {
 
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.video_player = None;
+            self.video_playback = None;
             return;
         }
 
@@ -11369,14 +11370,45 @@ impl ZaloGuiApp {
             screen_rect.max,
         );
         let mut should_close = false;
-        let mut trigger_play = ctx.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter));
+        let mut trigger_toggle_pause =
+            ctx.input(|i| i.key_pressed(Key::Space) || i.key_pressed(Key::Enter));
         let mut trigger_retry = false;
-        let mut trigger_stream_browser = false;
+        let mut trigger_seek: Option<f64> = None;
+        let mut trigger_toggle_mute = false;
+        let mut trigger_set_volume: Option<f32> = None;
 
-        let progress_label = if let Some(ref err) = viewer.download_error {
+        // Read current in-app playback snapshot
+        let pb_matches = self
+            .video_playback
+            .as_ref()
+            .is_some_and(|p| p.url == viewer.url);
+        let (pb_tex, pb_pos, pb_dur, pb_paused, pb_ended, pb_vol, pb_muted, pb_err) =
+            if pb_matches {
+                if let Some(p) = self.video_playback.as_ref() {
+                    (
+                        p.texture.clone(),
+                        p.position_secs,
+                        p.duration_secs,
+                        p.paused,
+                        p.ended,
+                        p.volume,
+                        p.muted,
+                        p.error.clone(),
+                    )
+                } else {
+                    (None, 0.0, 0.0, false, false, 1.0, false, None)
+                }
+            } else {
+                (None, 0.0, 0.0, false, false, 1.0, false, None)
+            };
+
+        let active_error = viewer.download_error.as_deref().or(pb_err.as_deref());
+        let progress_label = if let Some(err) = active_error {
             format!("⚠️ {err}")
+        } else if pb_tex.is_some() {
+            String::new()
         } else if viewer.is_downloaded {
-            "✅ Đã tải xong — bấm để phát".to_string()
+            "⏳ Đang khởi tạo trình phát video…".to_string()
         } else if let Some(total) = viewer.total_bytes.filter(|&t| t > 0) {
             let pct = ((viewer.downloaded_bytes.saturating_mul(100)) / total).min(100);
             let done_mb = viewer.downloaded_bytes as f64 / (1024.0 * 1024.0);
@@ -11389,14 +11421,16 @@ impl ZaloGuiApp {
             "⏳ Đang kết nối máy chủ…".to_string()
         };
 
-        let active_tex = viewer
-            .thumb_key
-            .as_ref()
-            .and_then(|k| self.sticker_textures.get(k))
-            .cloned();
+        let active_tex = pb_tex.clone().or_else(|| {
+            viewer
+                .thumb_key
+                .as_ref()
+                .and_then(|k| self.sticker_textures.get(k))
+                .cloned()
+        });
 
         let max_stage_w = (stage_area_rect.width() - 48.0).max(160.0);
-        let max_stage_h = (stage_area_rect.height() - 96.0).max(120.0);
+        let max_stage_h = (stage_area_rect.height() - 108.0).max(120.0);
 
         let (disp_w, disp_h) = if let Some(ref tex) = active_tex {
             let [tw, th] = tex.size();
@@ -11419,7 +11453,7 @@ impl ZaloGuiApp {
                 let bg_col = Color32::from_rgba_unmultiplied(12, 14, 18, 248);
                 painter.rect_filled(bg_rect, Rounding::ZERO, bg_col);
 
-                let video_center = Pos2::new(bg_rect.center().x, bg_rect.center().y - 28.0);
+                let video_center = Pos2::new(bg_rect.center().x, bg_rect.center().y - 30.0);
                 let video_rect = Rect::from_center_size(video_center, Vec2::new(disp_w, disp_h));
 
                 if let Some(ref tex) = active_tex {
@@ -11435,39 +11469,44 @@ impl ZaloGuiApp {
                         Stroke::new(1.0_f32, pal.border),
                     );
 
-                    let center_btn_r =
-                        Rect::from_center_size(video_rect.center(), Vec2::splat(68.0));
-                    let is_hovered = bg_resp
-                        .hover_pos()
-                        .map(|p| video_rect.contains(p))
-                        .unwrap_or(false);
-
-                    let btn_col = if is_hovered {
-                        pal.primary
-                    } else {
-                        Color32::from_black_alpha(150)
-                    };
-                    painter.circle_filled(center_btn_r.center(), 34.0, btn_col);
-                    painter.circle_stroke(
-                        center_btn_r.center(),
-                        34.0,
-                        Stroke::new(1.5_f32, Color32::WHITE),
-                    );
-                    draw_icon_play(
-                        &painter,
-                        center_btn_r.center() + Vec2::new(3.0, 0.0),
-                        28.0,
-                        Color32::WHITE,
-                    );
-
-                    let hint_pos = center_btn_r.center() + Vec2::new(0.0, 48.0);
-                    painter.text(
-                        hint_pos,
-                        egui::Align2::CENTER_CENTER,
-                        &progress_label,
-                        FontId::proportional(13.0),
-                        Color32::WHITE,
-                    );
+                    // Show big center play button only when paused, ended, or still downloading.
+                    let show_center_overlay =
+                        pb_tex.is_none() || pb_paused || pb_ended || active_error.is_some();
+                    if show_center_overlay {
+                        let center_btn_r =
+                            Rect::from_center_size(video_rect.center(), Vec2::splat(64.0));
+                        let is_hovered = bg_resp
+                            .hover_pos()
+                            .map(|p| video_rect.contains(p))
+                            .unwrap_or(false);
+                        let btn_col = if is_hovered {
+                            pal.primary
+                        } else {
+                            Color32::from_black_alpha(150)
+                        };
+                        painter.circle_filled(center_btn_r.center(), 32.0, btn_col);
+                        painter.circle_stroke(
+                            center_btn_r.center(),
+                            32.0,
+                            Stroke::new(1.5_f32, Color32::WHITE),
+                        );
+                        draw_icon_play(
+                            &painter,
+                            center_btn_r.center() + Vec2::new(3.0, 0.0),
+                            26.0,
+                            Color32::WHITE,
+                        );
+                        if !progress_label.is_empty() {
+                            let hint_pos = center_btn_r.center() + Vec2::new(0.0, 48.0);
+                            painter.text(
+                                hint_pos,
+                                egui::Align2::CENTER_CENTER,
+                                &progress_label,
+                                FontId::proportional(13.0),
+                                Color32::WHITE,
+                            );
+                        }
+                    }
 
                     if bg_resp.clicked() {
                         let ptr = bg_resp
@@ -11475,7 +11514,11 @@ impl ZaloGuiApp {
                             .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
                         if let Some(p) = ptr {
                             if video_rect.contains(p) {
-                                trigger_play = true;
+                                if active_error.is_some() {
+                                    trigger_retry = true;
+                                } else {
+                                    trigger_toggle_pause = true;
+                                }
                             } else {
                                 should_close = true;
                             }
@@ -11495,7 +11538,9 @@ impl ZaloGuiApp {
                         FontId::proportional(14.0),
                         pal.text_primary,
                     );
-                    if let Some(total) = viewer.total_bytes.filter(|&t| t > 0 && viewer.is_downloading) {
+                    if let Some(total) =
+                        viewer.total_bytes.filter(|&t| t > 0 && viewer.is_downloading)
+                    {
                         let frac = (viewer.downloaded_bytes as f32 / total as f32).clamp(0.0, 1.0);
                         let bar_w = (video_rect.width() - 64.0).max(80.0);
                         let bar_rect = Rect::from_center_size(
@@ -11503,10 +11548,8 @@ impl ZaloGuiApp {
                             Vec2::new(bar_w, 6.0),
                         );
                         painter.rect_filled(bar_rect, Rounding::same(3.0), pal.border);
-                        let fill_rect = Rect::from_min_size(
-                            bar_rect.min,
-                            Vec2::new(bar_w * frac, 6.0),
-                        );
+                        let fill_rect =
+                            Rect::from_min_size(bar_rect.min, Vec2::new(bar_w * frac, 6.0));
                         painter.rect_filled(fill_rect, Rounding::same(3.0), pal.primary);
                     }
                     if bg_resp.clicked() {
@@ -11514,10 +11557,10 @@ impl ZaloGuiApp {
                             .interact_pointer_pos()
                             .or_else(|| ctx.input(|i| i.pointer.latest_pos()));
                         if ptr.is_some_and(|p| video_rect.contains(p)) {
-                            if viewer.download_error.is_some() {
+                            if active_error.is_some() {
                                 trigger_retry = true;
                             } else {
-                                trigger_play = true;
+                                trigger_toggle_pause = true;
                             }
                         } else {
                             should_close = true;
@@ -11526,11 +11569,11 @@ impl ZaloGuiApp {
                 }
             });
 
-        let controls_w = (stage_area_rect.width() - 48.0).clamp(360.0, 600.0);
-        let controls_h = 48.0_f32;
+        let controls_w = (stage_area_rect.width() - 48.0).clamp(380.0, 660.0);
+        let controls_h = 52.0_f32;
         let controls_pos = Pos2::new(
             stage_area_rect.center().x - controls_w * 0.5,
-            (stage_area_rect.bottom() - controls_h - 20.0).max(stage_area_rect.top() + 60.0),
+            (stage_area_rect.bottom() - controls_h - 18.0).max(stage_area_rect.top() + 60.0),
         );
 
         egui::Area::new(Id::new("video_player_controls"))
@@ -11538,101 +11581,112 @@ impl ZaloGuiApp {
             .fixed_pos(controls_pos)
             .show(ctx, |ui| {
                 egui::Frame::none()
-                    .fill(Color32::from_rgba_unmultiplied(26, 29, 36, 240))
+                    .fill(Color32::from_rgba_unmultiplied(24, 27, 34, 242))
                     .stroke(Stroke::new(1.0_f32, pal.border))
                     .rounding(Rounding::same(24.0))
-                    .inner_margin(Margin::symmetric(14.0, 6.0))
+                    .inner_margin(Margin::symmetric(14.0, 8.0))
                     .show(ui, |ui| {
-                        ui.set_min_size(Vec2::new(controls_w - 28.0, controls_h - 12.0));
-                        ui.set_max_size(Vec2::new(controls_w - 28.0, controls_h - 12.0));
+                        ui.set_min_size(Vec2::new(controls_w - 28.0, controls_h - 16.0));
+                        ui.set_max_size(Vec2::new(controls_w - 28.0, controls_h - 16.0));
                         ui.horizontal_centered(|ui| {
-                            let play_label = if viewer.download_error.is_some() {
-                                "↻  Thử tải lại"
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let play_txt = if active_error.is_some() {
+                                "↻ Thử lại"
                             } else if viewer.is_downloading {
-                                "⏳ Đang tải…"
+                                "⏳"
+                            } else if pb_ended {
+                                "↻ Phát lại"
+                            } else if pb_paused {
+                                "▶ Phát"
                             } else {
-                                "▶  Phát video"
+                                "⏸ Tạm dừng"
                             };
                             let play_btn = egui::Button::new(
-                                RichText::new(play_label)
-                                    .size(13.0)
+                                RichText::new(play_txt)
+                                    .size(12.2)
                                     .color(pal.primary_fg)
                                     .strong(),
                             )
                             .fill(pal.primary)
-                            .stroke(Stroke::new(1.0_f32, pal.primary_hover))
                             .rounding(Rounding::same(16.0))
-                            .min_size(Vec2::new(124.0, 32.0));
+                            .min_size(Vec2::new(86.0, 30.0));
                             if ui
                                 .add(play_btn)
                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Tải về bộ nhớ đệm và phát bằng trình phát mặc định")
                                 .clicked()
                             {
-                                if viewer.download_error.is_some() {
+                                if active_error.is_some() {
                                     trigger_retry = true;
                                 } else {
-                                    trigger_play = true;
+                                    trigger_toggle_pause = true;
                                 }
                             }
 
-                            ui.add_space(6.0);
+                            let pos_str = super::video_player::format_playback_time(pb_pos);
+                            let dur_str = super::video_player::format_playback_time(pb_dur);
+                            ui.label(
+                                RichText::new(pos_str)
+                                    .size(11.5)
+                                    .color(Color32::WHITE)
+                                    .monospace(),
+                            );
 
-                            let stream_btn = egui::Button::new(
-                                RichText::new(format!("{} Xem ngay", lucide::EXTERNAL_LINK))
-                                    .size(11.8)
-                                    .color(pal.text_primary),
+                            let slider_w = (controls_w - 340.0).max(90.0);
+                            let mut seek_val = pb_pos;
+                            let max_dur = pb_dur.max(0.1);
+                            ui.style_mut().spacing.slider_width = slider_w;
+                            let slider_resp = ui.add_enabled(
+                                pb_dur > 0.0,
+                                egui::Slider::new(&mut seek_val, 0.0..=max_dur)
+                                    .show_value(false),
+                            );
+                            if slider_resp.changed() {
+                                trigger_seek = Some(seek_val);
+                            }
+
+                            ui.label(
+                                RichText::new(dur_str)
+                                    .size(11.5)
+                                    .color(pal.text_muted)
+                                    .monospace(),
+                            );
+
+                            let mute_btn = egui::Button::new(
+                                RichText::new(if pb_muted || pb_vol <= 0.01 { "🔇" } else { "🔊" })
+                                    .size(13.0)
+                                    .color(Color32::WHITE),
                             )
                             .fill(pal.bg_elevated)
                             .stroke(Stroke::new(1.0_f32, pal.border))
                             .rounding(Rounding::same(14.0))
-                            .min_size(Vec2::new(96.0, 28.0));
+                            .min_size(Vec2::new(30.0, 28.0));
                             if ui
-                                .add(stream_btn)
+                                .add(mute_btn)
                                 .on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text("Phát trực tuyến ngay trên trình duyệt mà không cần chờ tải xong")
+                                .on_hover_text(if pb_muted { "Bật âm thanh" } else { "Tắt âm thanh" })
                                 .clicked()
                             {
-                                trigger_stream_browser = true;
+                                trigger_toggle_mute = true;
                             }
 
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-
-                                // Close button [Esc]
-                                let close_dock_btn = egui::Button::new(
-                                    RichText::new("✕ Đóng")
-                                        .size(11.8)
-                                        .color(pal.text_secondary),
-                                )
-                                .fill(pal.bg_elevated)
-                                .stroke(Stroke::new(1.0_f32, pal.border))
-                                .rounding(Rounding::same(14.0))
-                                .min_size(Vec2::new(64.0, 28.0));
-                                if ui
-                                    .add(close_dock_btn)
-                                    .on_hover_cursor(CursorIcon::PointingHand)
-                                    .on_hover_text("Đóng xem video (Esc)")
-                                    .clicked()
-                                {
-                                    should_close = true;
-                                }
-                            });
+                            let mut vol_val = if pb_muted { 0.0 } else { pb_vol };
+                            ui.style_mut().spacing.slider_width = 56.0;
+                            let vol_resp = ui.add(
+                                egui::Slider::new(&mut vol_val, 0.0..=1.0).show_value(false),
+                            );
+                            if vol_resp.changed() {
+                                trigger_set_volume = Some(vol_val);
+                            }
                         });
                     });
             });
 
-        if trigger_stream_browser {
-            match open_external_url(&viewer.url) {
-                Ok(()) => {
-                    should_close = true;
-                    self.show_toast("🎬 Đang phát trực tuyến video…");
-                }
-                Err(err) => {
-                    self.show_toast(format!("⚠️ Không mở được video: {err}"));
-                }
+        if trigger_retry {
+            if let Some(bad) = viewer.cached_path.take() {
+                let _ = std::fs::remove_file(&bad);
             }
-        } else if trigger_retry {
+            self.video_playback = None;
+            viewer.is_downloaded = false;
             viewer.is_downloading = true;
             viewer.play_on_download = true;
             viewer.downloaded_bytes = 0;
@@ -11649,33 +11703,30 @@ impl ZaloGuiApp {
                     thumb_key: vthumb_key,
                 });
             }
-        } else if trigger_play {
-            if let Some(ref cp) = viewer.cached_path {
-                match open_external_url(cp.to_str().unwrap_or(&viewer.url)) {
-                    Ok(()) => {
-                        should_close = true;
-                        self.show_toast("🎬 Đang phát video…");
-                    }
-                    Err(err) => {
-                        self.show_toast(format!("⚠️ Không mở được trình phát video: {err}"));
-                    }
+        } else {
+            if let Some(secs) = trigger_seek {
+                if let Some(pb) = self.video_playback.as_mut() {
+                    pb.seek(secs);
                 }
-            } else if !viewer.is_downloading {
-                viewer.is_downloading = true;
-                viewer.play_on_download = true;
-                let vthumb_key = viewer
-                    .thumb_key
-                    .clone()
-                    .unwrap_or_else(|| crate::gui::messages::video_thumb_key(&viewer.url));
-                if let Some(tx) = WORKER_TX.get() {
-                    let _ = tx.send(WorkerCmd::DownloadVideoForPlay {
-                        url: viewer.url.clone(),
-                        uin: self.user_uin.clone(),
-                        thumb_key: vthumb_key,
-                    });
+            }
+            if trigger_toggle_mute {
+                if let Some(pb) = self.video_playback.as_mut() {
+                    pb.toggle_mute();
                 }
-            } else {
-                viewer.play_on_download = true;
+            }
+            if let Some(vol) = trigger_set_volume {
+                if let Some(pb) = self.video_playback.as_mut() {
+                    pb.set_volume(vol);
+                }
+            }
+            if trigger_toggle_pause {
+                if let Some(pb) = self.video_playback.as_mut() {
+                    if pb.url == viewer.url {
+                        pb.toggle_pause();
+                    }
+                } else if let Some(ref cp) = viewer.cached_path {
+                    self.start_in_app_video_playback(viewer.url.clone(), cp.clone(), ctx);
+                }
             }
         }
 
@@ -11831,6 +11882,7 @@ impl ZaloGuiApp {
 
         if should_close {
             self.video_player = None;
+            self.video_playback = None;
         } else {
             self.video_player = Some(viewer);
         }

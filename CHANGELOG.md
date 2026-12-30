@@ -3,6 +3,16 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.50] - 2026-12-30
+
+### Added
+
+- Xây dựng trình phát video tích hợp trực tiếp bằng Rust ngay bên trong ZepLao (giải mã phần cứng qua Windows Media Foundation `IMFSourceReader` + phát âm thanh bằng `rodio` + hiển thị khung hình GPU trực tiếp trong `egui`), không phụ thuộc trình phát Media Player của hệ điều hành; hỗ trợ bấm/Space để phát & tạm dừng, thanh tua thời gian, âm lượng, tắt tiếng và lưu tệp về máy.
+
+### Fixed
+
+- Sửa triệt để lỗi `0xC00D36E5` không mở được tệp video đã lưu tạm: không còn lưu bản tải cắt ngắn 25 MB của luồng tạo thumbnail vào bộ nhớ đệm phát video, kiểm tra đủ `Content-Length`, chặn trang lỗi HTML/JSON và tự động xóa + tải lại một lần nếu gặp tệp cache cũ bị hỏng.
+
 ## [1.1.49] - 2026-12-30
 
 ### Fixed

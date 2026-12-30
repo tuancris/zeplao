@@ -8085,38 +8085,31 @@ impl ZaloGuiApp {
                                         && std::fs::metadata(&temp_path)
                                             .map(|m| m.len() > 0)
                                             .unwrap_or(false);
+                                    let vthumb_key = thumb_key
+                                        .clone()
+                                        .unwrap_or_else(|| crate::gui::messages::video_thumb_key(&url));
+
+                                    self.video_player = Some(VideoPlayerModal {
+                                        url: url.clone(),
+                                        title,
+                                        sender,
+                                        time,
+                                        thumb_key: Some(vthumb_key.clone()),
+                                        is_downloaded: is_cached,
+                                        is_downloading: !is_cached,
+                                        play_on_download: !is_cached,
+                                        cached_path: is_cached.then(|| temp_path.clone()),
+                                        downloaded_bytes: 0,
+                                        total_bytes: None,
+                                        download_error: None,
+                                        retried_corrupt_cache: false,
+                                    });
 
                                     if is_cached {
-                                        // 1-click instant playback when video is already cached.
-                                        match open_external_url(temp_path.to_str().unwrap_or(&url)) {
-                                            Ok(()) => {
-                                                self.show_toast("🎬 Đang phát video…");
-                                            }
-                                            Err(err) => {
-                                                self.show_toast(format!(
-                                                    "⚠️ Không mở được trình phát video: {err}"
-                                                ));
-                                            }
-                                        }
+                                        // Play immediately inside ZepLao using the native Rust player.
+                                        self.start_in_app_video_playback(url, temp_path, ctx);
                                     } else {
-                                        let vthumb_key = thumb_key
-                                            .clone()
-                                            .unwrap_or_else(|| crate::gui::messages::video_thumb_key(&url));
-                                        self.video_player = Some(VideoPlayerModal {
-                                            url: url.clone(),
-                                            title,
-                                            sender,
-                                            time,
-                                            thumb_key: Some(vthumb_key.clone()),
-                                            is_downloaded: false,
-                                            is_downloading: true,
-                                            play_on_download: true,
-                                            cached_path: None,
-                                            downloaded_bytes: 0,
-                                            total_bytes: None,
-                                            download_error: None,
-                                        });
-                                        self.show_toast("⏳ Đang tải video để phát…");
+                                        self.video_playback = None;
                                         if let Some(tx) = WORKER_TX.get() {
                                             let _ = tx.send(WorkerCmd::DownloadVideoForPlay {
                                                 url,

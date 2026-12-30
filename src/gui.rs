@@ -39,6 +39,7 @@ mod theme;
 mod window_badge;
 mod voice_playback;
 pub use voice_playback::VoiceStatus;
+pub(crate) mod video_player;
 #[cfg(target_os = "linux")]
 mod tray;
 #[cfg(windows)]
@@ -1324,6 +1325,7 @@ pub(crate) struct VideoPlayerModal {
     pub downloaded_bytes: u64,
     pub total_bytes: Option<u64>,
     pub download_error: Option<String>,
+    pub retried_corrupt_cache: bool,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FeedModalTab {
@@ -2097,6 +2099,7 @@ pub struct ZaloGuiApp {
     input_message: String,
     status_msg: String,
     voice_playback: Option<voice_playback::VoicePlayback>,
+    pub(super) video_playback: Option<video_player::VideoPlaybackHandle>,
     pub(crate) voice_recorder: Option<crate::audio::VoiceRecorder>,
 
     replying_to: Option<ChatMessage>,
@@ -2617,6 +2620,7 @@ impl ZaloGuiApp {
             search_query: String::new(),
             input_message: String::new(),
             voice_playback: None,
+            video_playback: None,
             voice_recorder: None,
             replying_to: None,
             forward_msg: None,
@@ -3921,6 +3925,7 @@ impl ZaloGuiApp {
         self.dev_panel_open = false;
         self.image_viewer = None;
         self.video_player = None;
+        self.video_playback = None;
         self.doc_viewer = None;
         self.forward_msg = None;
         self.forward_selected_ids.clear();
@@ -4143,6 +4148,8 @@ impl ZaloGuiApp {
         self.hidden_pin_modal = None;
         self.hidden_pin_search_cache = (String::new(), false);
         self.add_friend_modal = None;
+        self.video_player = None;
+        self.video_playback = None;
         self.login_in_progress = false;
         self.qr_texture = None;
         self.qr_status = "Chọn tài khoản đã lưu hoặc tạo mã QR để đăng nhập.".into();
@@ -4332,6 +4339,66 @@ impl ZaloGuiApp {
                     let _ = store.set_thread_read(&tid, &mid);
                 }
             });
+        }
+    }
+
+    pub(super) fn start_in_app_video_playback(
+        &mut self,
+        url: String,
+        path: std::path::PathBuf,
+        ctx: &egui::Context,
+    ) {
+        self.video_playback = Some(video_player::VideoPlaybackHandle::start(
+            url,
+            path,
+            ctx.clone(),
+        ));
+        ctx.request_repaint();
+    }
+
+    pub(super) fn poll_video_playback(&mut self, ctx: &egui::Context) {
+        if self.video_player.is_none() || self.app_locked || !self.is_logged_in {
+            self.video_playback = None;
+            return;
+        }
+        let corrupt = self
+            .video_playback
+            .as_mut()
+            .and_then(|handle| handle.poll(ctx));
+        if corrupt == Some(true) {
+            // Self-heal truncated/corrupt cached MP4 (e.g. 0xC00D36E5) automatically once.
+            let retry_info = self.video_player.as_mut().and_then(|vp| {
+                if vp.retried_corrupt_cache || vp.url.is_empty() {
+                    return None;
+                }
+                vp.retried_corrupt_cache = true;
+                if let Some(bad_path) = vp.cached_path.take() {
+                    let _ = std::fs::remove_file(&bad_path);
+                }
+                vp.is_downloaded = false;
+                vp.is_downloading = true;
+                vp.play_on_download = true;
+                vp.downloaded_bytes = 0;
+                vp.total_bytes = None;
+                vp.download_error = None;
+                let vthumb_key = vp
+                    .thumb_key
+                    .clone()
+                    .unwrap_or_else(|| messages::video_thumb_key(&vp.url));
+                Some((vp.url.clone(), vthumb_key))
+            });
+            if let Some((url, vthumb_key)) = retry_info {
+                self.video_playback = None;
+                self.show_toast("⏳ Tệp đệm video bị lỗi, đang tự động tải lại bản đầy đủ…");
+                if let Some(tx) = WORKER_TX.get() {
+                    let _ = tx.send(WorkerCmd::DownloadVideoForPlay {
+                        url,
+                        uin: self.user_uin.clone(),
+                        thumb_key: vthumb_key,
+                    });
+                }
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -5254,6 +5321,8 @@ impl ZaloGuiApp {
                     self.reaction_unread_counts.clear();
                     self.notified_msg_ids.clear();
                     self.add_friend_modal = None;
+                    self.video_player = None;
+                    self.video_playback = None;
                     self.unread_counts = unread_counts_from_read_points(&threads);
                     self.user_name = name.clone();
                     self.user_avatar = avatar;
@@ -5417,15 +5486,7 @@ impl ZaloGuiApp {
                         }
                     }
                     if should_launch {
-                        match messages::open_external_url(path.to_str().unwrap_or(&url)) {
-                            Ok(()) => {
-                                self.video_player = None;
-                                self.show_toast("🎬 Đang phát video…");
-                            }
-                            Err(err) => {
-                                self.show_toast(format!("⚠️ Không mở được trình phát video: {err}"));
-                            }
-                        }
+                        self.start_in_app_video_playback(url, path, ctx);
                     }
                     ctx.request_repaint();
                 }
@@ -7574,6 +7635,7 @@ impl eframe::App for ZaloGuiApp {
         let frame_t0 = std::time::Instant::now();
         repaint_monitor_record(ctx);
         self.update_voice_playback();
+        self.poll_video_playback(ctx);
         self.update_frame(ctx, frame);
         self.sync_unread_badge(ctx);
         self.flush_persist_threads(false);

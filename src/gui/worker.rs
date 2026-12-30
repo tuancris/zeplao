@@ -6367,10 +6367,12 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     return;
                                 }
 
-                                // 3. Probe size via HEAD: small/medium videos (<= 25 MB) are cached
-                                //    atomically to disk so clicking Play is instant; larger videos
-                                //    fetch a 4 MB prefix probe for faststart MP4 thumbnails.
-                                const FULL_CACHE_MAX_BYTES: u64 = 25 * 1024 * 1024;
+                                // 3. Probe size via HEAD: small videos (known <= 15 MB) are downloaded
+                                //    in full (NO Range cap!) so they are never truncated; unknown-size
+                                //    or large videos download a 4 MB probe to a temporary `probe_` file
+                                //    (NEVER written to `cached_video` so a truncated prefix can never
+                                //    poison playback with `0xC00D36E5`).
+                                const FULL_CACHE_MAX_BYTES: u64 = 15 * 1024 * 1024;
                                 const PREFIX_PROBE_BYTES: u64 = 4 * 1024 * 1024;
                                 let head_len = client
                                     .head(&url)
@@ -6381,7 +6383,22 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .filter(|r| r.status().is_success())
                                     .and_then(|r| r.content_length());
 
-                                let sample_path = if head_len.is_some_and(|n| n > FULL_CACHE_MAX_BYTES) {
+                                let sample_path = if head_len
+                                    .is_some_and(|n| n > 0 && n <= FULL_CACHE_MAX_BYTES)
+                                {
+                                    match stream_url_to_file_atomic(
+                                        &client,
+                                        &url,
+                                        &cached_video,
+                                        None,
+                                        |_, _| {},
+                                    )
+                                    .await
+                                    {
+                                        Ok(()) => Some((cached_video.clone(), false)),
+                                        Err(_) => None,
+                                    }
+                                } else {
                                     let probe = video_dir.join(format!("probe_{hash}.mp4"));
                                     match stream_url_to_file_atomic(
                                         &client,
@@ -6393,19 +6410,6 @@ pub(super) fn spawn_session_worker(session: Session, gui_tx: GuiTx, egui_ctx: eg
                                     .await
                                     {
                                         Ok(()) => Some((probe, true)),
-                                        Err(_) => None,
-                                    }
-                                } else {
-                                    match stream_url_to_file_atomic(
-                                        &client,
-                                        &url,
-                                        &cached_video,
-                                        Some(FULL_CACHE_MAX_BYTES),
-                                        |_, _| {},
-                                    )
-                                    .await
-                                    {
-                                        Ok(()) => Some((cached_video.clone(), false)),
                                         Err(_) => None,
                                     }
                                 };
@@ -7327,6 +7331,16 @@ where
     if !resp.status().is_success() {
         return Err(format!("Máy chủ trả mã HTTP {}", resp.status().as_u16()));
     }
+    if let Some(ct) = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+    {
+        let ct_lower = ct.to_ascii_lowercase();
+        if ct_lower.starts_with("text/") || ct_lower.contains("application/json") {
+            return Err(format!("Liên kết video đã hết hạn hoặc không hợp lệ ({ct})"));
+        }
+    }
     let total = resp.content_length();
     if let Some(parent) = dest.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -7338,6 +7352,7 @@ where
     let mut file = std::fs::File::create(&part_path)
         .map_err(|e| format!("Không tạo được tệp tạm video: {e}"))?;
     let mut written: u64 = 0;
+    let mut header_checked = false;
     on_progress(0, total);
     while let Some(chunk) = resp
         .chunk()
@@ -7349,6 +7364,24 @@ where
     {
         if chunk.is_empty() {
             continue;
+        }
+        if !header_checked {
+            header_checked = true;
+            let trim_head = chunk
+                .iter()
+                .copied()
+                .skip_while(|b| b.is_ascii_whitespace())
+                .take(16)
+                .collect::<Vec<u8>>();
+            let head_lower = String::from_utf8_lossy(&trim_head).to_ascii_lowercase();
+            if head_lower.starts_with("<!doctype")
+                || head_lower.starts_with("<html")
+                || head_lower.starts_with("{\"error")
+            {
+                drop(file);
+                let _ = std::fs::remove_file(&part_path);
+                return Err("Liên kết video đã hết hạn hoặc bị máy chủ từ chối".into());
+            }
         }
         let slice = if let Some(limit) = max_bytes {
             let remain = limit.saturating_sub(written) as usize;
@@ -7374,6 +7407,16 @@ where
         let _ = std::fs::remove_file(&part_path);
         return Err("Tệp video tải về bị trống".into());
     }
+    if max_bytes.is_none() {
+        if let Some(expected) = total.filter(|&n| n > 0) {
+            if written < expected {
+                let _ = std::fs::remove_file(&part_path);
+                return Err(format!(
+                    "Tải video chưa hoàn tất ({written}/{expected} byte)"
+                ));
+            }
+        }
+    }
     if dest.exists() {
         let _ = std::fs::remove_file(dest);
     }
@@ -7393,6 +7436,10 @@ pub(crate) fn extract_video_thumbnail_from_path(
 ) -> Option<image::RgbaImage> {
     #[cfg(windows)]
     if let Some(img) = extract_video_thumbnail_windows(path, 480) {
+        return Some(img);
+    }
+    #[cfg(windows)]
+    if let Some(img) = crate::gui::video_player::extract_first_frame_mf(path) {
         return Some(img);
     }
     if crate::media::is_ffmpeg_available() {
@@ -7674,6 +7721,52 @@ mod video_download_and_thumb_tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".part"))
             .collect();
         assert!(leftover_parts.is_empty());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = srv.join();
+    }
+
+    #[test]
+    fn stream_url_to_file_atomic_rejects_html_error_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut req_buf = [0u8; 1024];
+                let _ = stream.read(&mut req_buf);
+                let body = b"<!DOCTYPE html><html><body>403 Forbidden</body></html>";
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(body);
+            }
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "zeplao_vid_html_reject_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let dest = tmp_dir.join("bad.mp4");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = reqwest::Client::new();
+        let url = format!("http://{addr}/expired.mp4");
+
+        let err = rt.block_on(stream_url_to_file_atomic(
+            &client,
+            &url,
+            &dest,
+            None,
+            |_, _| {},
+        ));
+        assert!(err.is_err(), "HTML error page must not be saved as cached MP4");
+        assert!(!dest.exists(), "rejected video file must not exist on disk");
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
         let _ = srv.join();
