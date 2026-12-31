@@ -2470,6 +2470,7 @@ impl ZaloGuiApp {
             }
         }
         setup_custom_fonts_with_choice(&cc.egui_ctx, &loaded_settings.font_family);
+        messages::install_label_selection_right_click_guard(&cc.egui_ctx);
         let safe_scale = loaded_settings.normalized_font_scale();
         cc.egui_ctx.set_zoom_factor(safe_scale);
         if session.proxy_url.is_none() && !loaded_settings.proxy_url.trim().is_empty() {

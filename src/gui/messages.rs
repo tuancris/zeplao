@@ -2792,7 +2792,16 @@ pub(super) fn render_message_body(
         let _ = open_external_url(&url);
     }
     dom_resp.context_menu(|ui| {
-        style_context_menu(ui, pal, 164.0);
+        let selected_text = active_selected_label_text(ui.ctx());
+        style_context_menu(ui, pal, 184.0);
+        if let Some(selected) = selected_text {
+            if context_menu_item(ui, Some(lucide::COPY), "Copy đoạn đã chọn", pal, false).clicked()
+            {
+                ui.ctx().copy_text(selected);
+                clear_captured_selected_label_text(ui.ctx());
+                ui.close_menu();
+            }
+        }
         if context_menu_item(ui, Some(lucide::COPY), "Sao chép liên kết", pal, false).clicked() {
             ui.ctx().copy_text(url.clone());
             ui.close_menu();
@@ -2960,7 +2969,23 @@ fn attach_url_copy_menu(resp: &egui::Response, url: &str) {
         } else {
             ThemePalette::light()
         };
-        style_context_menu(ui, &menu_pal, 164.0);
+        let selected_text = active_selected_label_text(ui.ctx());
+        style_context_menu(ui, &menu_pal, 184.0);
+        if let Some(selected) = selected_text {
+            if context_menu_item(
+                ui,
+                Some(lucide::COPY),
+                "Copy đoạn đã chọn",
+                &menu_pal,
+                false,
+            )
+            .clicked()
+            {
+                ui.ctx().copy_text(selected);
+                clear_captured_selected_label_text(ui.ctx());
+                ui.close_menu();
+            }
+        }
         if context_menu_item(ui, Some(lucide::COPY), "Sao chép liên kết", &menu_pal, false).clicked()
         {
             ui.ctx().copy_text(owned.clone());
@@ -6252,9 +6277,315 @@ fn menu_text_item(ui: &mut egui::Ui, label: &str, text_color: Color32) -> egui::
 }
 
 const BUBBLE_CTX_MENU_KEY: &str = "active_bubble_context_menu";
+const BUBBLE_CTX_MENU_RECT_KEY: &str = "active_bubble_context_menu_rect";
 const BUBBLE_CTX_OPEN_TIME_KEY: &str = "bubble_context_menu_open_time";
 const BUBBLE_TRANSLATE_SUB_KEY: &str = "bubble_translate_submenu";
 const BUBBLE_FLYOUT_RECT_KEY: &str = "bubble_translate_flyout_rect";
+const BUBBLE_HOVER_BAR_RECT_KEY: &str = "active_bubble_hover_bar_rect";
+const LABEL_SEL_GUARD_INSTALLED_KEY: &str = "zeplao_label_sel_guard_installed";
+const LABEL_SEL_GUARD_STATE_KEY: &str = "zeplao_label_sel_guard_state";
+
+#[derive(Clone, Default)]
+struct LabelSelectionGuardState {
+    preserved: Option<egui::text_selection::LabelSelectionState>,
+    has_real_selection: bool,
+    primary_press_pos: Option<Pos2>,
+    shielding_secondary: bool,
+    shielding_menu_click: bool,
+    pending_probe: bool,
+    probing_text: bool,
+    probe_had_user_copy: bool,
+    saved_focus: Option<Id>,
+    captured_text: Option<String>,
+}
+
+/// Preserve egui `LabelSelectionState` across right-clicks and context-menu interactions,
+/// and silently extract the highlighted substring so the context menu can copy exactly what
+/// the user selected without losing the highlight or overwriting the clipboard prematurely.
+pub(crate) fn install_label_selection_right_click_guard(ctx: &egui::Context) {
+    let installed_id = Id::new(LABEL_SEL_GUARD_INSTALLED_KEY);
+    let already = ctx.data(|d| d.get_temp::<bool>(installed_id).unwrap_or(false));
+    if already {
+        return;
+    }
+    ctx.data_mut(|d| d.insert_temp(installed_id, true));
+
+    ctx.on_begin_pass(
+        "zeplao_label_selection_guard_begin",
+        std::sync::Arc::new(|ctx: &egui::Context| {
+            let state_id = Id::new(LABEL_SEL_GUARD_STATE_KEY);
+            let mut guard = ctx
+                .data(|d| d.get_temp::<LabelSelectionGuardState>(state_id))
+                .unwrap_or_default();
+            let pre_state = egui::text_selection::LabelSelectionState::load(ctx);
+
+            let (
+                pointer_pos,
+                primary_pressed,
+                primary_down,
+                primary_released,
+                primary_double_or_triple,
+                secondary_pressed,
+                secondary_down,
+                secondary_released,
+                any_pressed,
+                shift_down,
+                ctrl_or_cmd,
+                arrow_select_key,
+                esc_pressed,
+                user_copy_event,
+            ) = ctx.input(|i| {
+                let shift = i.modifiers.shift;
+                let arrow = shift
+                    && (i.key_pressed(egui::Key::ArrowLeft)
+                        || i.key_pressed(egui::Key::ArrowRight)
+                        || i.key_pressed(egui::Key::ArrowUp)
+                        || i.key_pressed(egui::Key::ArrowDown)
+                        || i.key_pressed(egui::Key::Home)
+                        || i.key_pressed(egui::Key::End));
+                (
+                    i.pointer.hover_pos().or(i.pointer.interact_pos()),
+                    i.pointer.primary_pressed(),
+                    i.pointer.primary_down(),
+                    i.pointer.primary_released(),
+                    i.pointer.button_double_clicked(egui::PointerButton::Primary)
+                        || i.pointer.button_triple_clicked(egui::PointerButton::Primary),
+                    i.pointer.secondary_pressed(),
+                    i.pointer.secondary_down(),
+                    i.pointer.secondary_released(),
+                    i.pointer.any_pressed(),
+                    shift,
+                    i.modifiers.ctrl || i.modifiers.command,
+                    arrow,
+                    i.key_pressed(egui::Key::Escape),
+                    i.events
+                        .iter()
+                        .any(|e| matches!(e, egui::Event::Copy | egui::Event::Cut)),
+                )
+            });
+
+            let (menu_open, menu_rect, flyout_rect, hover_bar_rect): (
+                bool,
+                Option<Rect>,
+                Option<Rect>,
+                Option<Rect>,
+            ) = ctx.data(|d| {
+                (
+                    d.get_temp::<(String, Pos2, usize)>(Id::new(BUBBLE_CTX_MENU_KEY))
+                        .is_some(),
+                    d.get_temp::<Rect>(Id::new(BUBBLE_CTX_MENU_RECT_KEY)),
+                    d.get_temp::<Rect>(Id::new(BUBBLE_FLYOUT_RECT_KEY)),
+                    d.get_temp::<Rect>(Id::new(BUBBLE_HOVER_BAR_RECT_KEY)),
+                )
+            });
+            let any_popup_open = ctx.memory(|m| m.any_popup_open());
+
+            let in_hover_bar =
+                hover_bar_rect.is_some_and(|r| pointer_pos.is_some_and(|p| r.expand(2.0).contains(p)));
+            let pointer_in_menu_or_chrome = pointer_pos.is_some_and(|p| {
+                (menu_open
+                    && (menu_rect.is_some_and(|r| r.expand(4.0).contains(p))
+                        || flyout_rect.is_some_and(|r| r.expand(4.0).contains(p))))
+                    || in_hover_bar
+            });
+
+            let ctx_trigger_pressed = secondary_pressed || (primary_pressed && ctrl_or_cmd);
+            let ctx_trigger_down = secondary_down || (primary_down && ctrl_or_cmd);
+            let ctx_trigger_released = secondary_released || (primary_released && ctrl_or_cmd);
+
+            if esc_pressed {
+                guard.preserved = None;
+                guard.has_real_selection = false;
+                guard.shielding_secondary = false;
+                guard.shielding_menu_click = false;
+                guard.pending_probe = false;
+                guard.captured_text = None;
+                guard.primary_press_pos = None;
+            } else {
+                if !pre_state.has_selection()
+                    && !guard.shielding_secondary
+                    && !guard.shielding_menu_click
+                {
+                    guard.has_real_selection = false;
+                    if !menu_open && !any_popup_open {
+                        guard.captured_text = None;
+                        guard.preserved = None;
+                    }
+                }
+
+                if primary_pressed && !ctrl_or_cmd {
+                    if pointer_in_menu_or_chrome || any_popup_open {
+                        if pre_state.has_selection() && guard.has_real_selection {
+                            guard.preserved = Some(pre_state.clone());
+                            guard.shielding_menu_click = true;
+                            if in_hover_bar && guard.captured_text.is_none() {
+                                guard.pending_probe = true;
+                            }
+                        }
+                    } else {
+                        guard.shielding_secondary = false;
+                        guard.shielding_menu_click = false;
+                        guard.preserved = None;
+                        guard.captured_text = None;
+                        guard.pending_probe = false;
+                        if shift_down && pre_state.has_selection() {
+                            guard.has_real_selection = true;
+                        } else {
+                            guard.has_real_selection = false;
+                            guard.primary_press_pos = pointer_pos;
+                        }
+                    }
+                }
+
+                if primary_down && !ctrl_or_cmd && !guard.shielding_menu_click {
+                    if let (Some(start), Some(cur)) = (guard.primary_press_pos, pointer_pos) {
+                        if start.distance(cur) >= 2.0 && pre_state.has_selection() {
+                            guard.has_real_selection = true;
+                        }
+                    }
+                } else if !primary_down {
+                    guard.primary_press_pos = None;
+                }
+
+                if primary_double_or_triple || (arrow_select_key && pre_state.has_selection()) {
+                    guard.has_real_selection = true;
+                }
+
+                if ctx_trigger_pressed && pre_state.has_selection() && guard.has_real_selection {
+                    guard.preserved = Some(pre_state.clone());
+                    guard.shielding_secondary = true;
+                    guard.captured_text = None;
+                }
+
+                let should_probe_now = (guard.pending_probe
+                    || (ctx_trigger_released && guard.has_real_selection))
+                    && !any_pressed
+                    && !ctx_trigger_down
+                    && pre_state.has_selection()
+                    && guard.captured_text.is_none();
+
+                if should_probe_now {
+                    guard.shielding_secondary = false;
+                    guard.pending_probe = false;
+                    guard.probing_text = true;
+                    guard.probe_had_user_copy = user_copy_event;
+                    guard.saved_focus = ctx.memory(|m| m.focused());
+                    if let Some(fid) = guard.saved_focus {
+                        ctx.memory_mut(|m| m.surrender_focus(fid));
+                    }
+                    if !user_copy_event {
+                        ctx.input_mut(|i| i.events.push(egui::Event::Copy));
+                    }
+                } else if ctx_trigger_released && guard.shielding_secondary {
+                    // Same-frame right-click press + release: restore selection at end_pass,
+                    // then run the silent probe on Pass 1 when `any_pressed` is false.
+                    guard.pending_probe = true;
+                }
+            }
+
+            ctx.data_mut(|d| d.insert_temp(state_id, guard));
+        }),
+    );
+
+    ctx.on_end_pass(
+        "zeplao_label_selection_guard_end",
+        std::sync::Arc::new(|ctx: &egui::Context| {
+            let state_id = Id::new(LABEL_SEL_GUARD_STATE_KEY);
+            let mut guard = ctx
+                .data(|d| d.get_temp::<LabelSelectionGuardState>(state_id))
+                .unwrap_or_default();
+
+            let (pointer_pos, primary_down, secondary_down, ctrl_or_cmd) = ctx.input(|i| {
+                (
+                    i.pointer.hover_pos().or(i.pointer.interact_pos()),
+                    i.pointer.primary_down(),
+                    i.pointer.secondary_down(),
+                    i.modifiers.ctrl || i.modifiers.command,
+                )
+            });
+            let ctx_trigger_down = secondary_down || (primary_down && ctrl_or_cmd);
+
+            let mut need_discard = false;
+
+            if guard.probing_text {
+                let extracted = if guard.probe_had_user_copy {
+                    ctx.output(|o| o.copied_text.clone())
+                } else {
+                    ctx.output_mut(|o| std::mem::take(&mut o.copied_text))
+                };
+                if let Some(fid) = guard.saved_focus.take() {
+                    ctx.memory_mut(|m| m.request_focus(fid));
+                }
+                guard.probing_text = false;
+                guard.probe_had_user_copy = false;
+                if !extracted.is_empty() {
+                    guard.captured_text = Some(extracted);
+                    need_discard = true;
+                }
+            }
+
+            if guard.shielding_secondary {
+                if let Some(ref saved) = guard.preserved {
+                    saved.clone().store(ctx);
+                }
+                if !ctx_trigger_down {
+                    guard.shielding_secondary = false;
+                    if guard.pending_probe {
+                        need_discard = true;
+                    }
+                }
+            } else if guard.shielding_menu_click {
+                if let Some(ref saved) = guard.preserved {
+                    saved.clone().store(ctx);
+                }
+                if !primary_down {
+                    guard.shielding_menu_click = false;
+                    if guard.pending_probe {
+                        need_discard = true;
+                    }
+                }
+            }
+
+            let post_state = egui::text_selection::LabelSelectionState::load(ctx);
+            if primary_down
+                && !ctrl_or_cmd
+                && !guard.shielding_menu_click
+                && post_state.has_selection()
+            {
+                if let (Some(start), Some(cur)) = (guard.primary_press_pos, pointer_pos) {
+                    if start.distance(cur) >= 2.0 {
+                        guard.has_real_selection = true;
+                    }
+                }
+            }
+
+            if need_discard {
+                ctx.request_discard("zeplao preserve label selection for context menu");
+                ctx.request_repaint();
+            }
+
+            ctx.data_mut(|d| d.insert_temp(state_id, guard));
+        }),
+    );
+}
+
+fn active_selected_label_text(ctx: &egui::Context) -> Option<String> {
+    ctx.data(|d| {
+        d.get_temp::<LabelSelectionGuardState>(Id::new(LABEL_SEL_GUARD_STATE_KEY))
+            .and_then(|g| g.captured_text)
+            .filter(|s| !s.is_empty())
+    })
+}
+
+fn clear_captured_selected_label_text(ctx: &egui::Context) {
+    let state_id = Id::new(LABEL_SEL_GUARD_STATE_KEY);
+    ctx.data_mut(|d| {
+        if let Some(mut g) = d.get_temp::<LabelSelectionGuardState>(state_id) {
+            g.captured_text = None;
+            d.insert_temp(state_id, g);
+        }
+    });
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ContextMenuMetrics {
@@ -6264,7 +6595,11 @@ struct ContextMenuMetrics {
 }
 
 /// Compute context menu dimensions from rendered rows alone so hover flyouts never shift size.
-fn compute_context_menu_metrics(msg: &ChatMessage, now_ms: i64) -> ContextMenuMetrics {
+fn compute_context_menu_metrics(
+    msg: &ChatMessage,
+    now_ms: i64,
+    has_selected_text: bool,
+) -> ContextMenuMetrics {
     let vanished = msg.text.trim() == crate::chat::VANISH_EXPIRED_TEXT;
     let has_reactions = !msg.reaction_summaries.is_empty() || !msg.reactions.is_empty();
     let inner_w = if has_reactions { 220.0_f32 } else { 196.0_f32 };
@@ -6274,6 +6609,9 @@ fn compute_context_menu_metrics(msg: &ChatMessage, now_ms: i64) -> ContextMenuMe
     }
     if !vanished {
         rows += 3;
+        if has_selected_text {
+            rows += 1;
+        }
     }
     if !vanished && !msg.text.trim().is_empty() {
         rows += 1;
@@ -6454,6 +6792,7 @@ fn open_bubble_context_menu(
         d.insert_temp(Id::new(BUBBLE_CTX_OPEN_TIME_KEY), open_time);
         d.remove::<String>(hover_id);
         d.remove::<(String, Rect, u64)>(hover_id.with("state"));
+        d.remove::<Rect>(Id::new(BUBBLE_HOVER_BAR_RECT_KEY));
         d.remove::<bool>(Id::new(BUBBLE_TRANSLATE_SUB_KEY));
         d.remove::<Rect>(Id::new(BUBBLE_FLYOUT_RECT_KEY));
     });
@@ -6471,7 +6810,9 @@ pub(super) fn bubble_context_menu(
     _display_sender: &str,
     pending_translate: bool,
 ) -> Option<BubbleAction> {
+    install_label_selection_right_click_guard(ui.ctx());
     let ctx_menu_key = Id::new(BUBBLE_CTX_MENU_KEY);
+    let ctx_menu_rect_key = Id::new(BUBBLE_CTX_MENU_RECT_KEY);
     let open_time_key = Id::new(BUBBLE_CTX_OPEN_TIME_KEY);
     let translate_sub_key = Id::new(BUBBLE_TRANSLATE_SUB_KEY);
     let flyout_rect_key = Id::new(BUBBLE_FLYOUT_RECT_KEY);
@@ -6500,9 +6841,10 @@ pub(super) fn bubble_context_menu(
     let mut action = None;
     let mut close_menu = false;
 
+    let selected_label_text = active_selected_label_text(ui.ctx());
     let has_reactions = !msg.reaction_summaries.is_empty() || !msg.reactions.is_empty();
     let now_ms = crate::login::unix_now() * 1000;
-    let metrics = compute_context_menu_metrics(msg, now_ms);
+    let metrics = compute_context_menu_metrics(msg, now_ms, selected_label_text.is_some());
     let screen = ui.ctx().screen_rect();
     let menu_w = metrics.inner_w;
     let pos = clamp_context_menu_pos(menu_pos, screen, metrics.outer_w, metrics.outer_h);
@@ -6605,16 +6947,24 @@ pub(super) fn bubble_context_menu(
                         close_menu = true;
                     }
 
-                    if !vanished
-                        && menu_item(ui, lucide::COPY, "Copy tin nhắn", pal.text_primary)
-                            .clicked()
-                    {
-                        if is_zalo_photo_message(msg) {
-                            action = Some(photo_copy_action(msg));
-                        } else {
-                            ui.ctx().copy_text(msg.text.clone());
+                    if !vanished {
+                        if let Some(selected) = selected_label_text.clone() {
+                            if menu_item(ui, lucide::COPY, "Copy đoạn đã chọn", pal.text_primary)
+                                .clicked()
+                            {
+                                ui.ctx().copy_text(selected);
+                                close_menu = true;
+                            }
                         }
-                        close_menu = true;
+                        if menu_item(ui, lucide::COPY, "Copy tin nhắn", pal.text_primary).clicked()
+                        {
+                            if is_zalo_photo_message(msg) {
+                                action = Some(photo_copy_action(msg));
+                            } else {
+                                ui.ctx().copy_text(msg.text.clone());
+                            }
+                            close_menu = true;
+                        }
                     }
                     // dịch"; đang pending → disable; còn lại chọn nguồn
                     // ("Tự động" = heuristic; Latin ngoài en nên chọn tay vì
@@ -6858,6 +7208,8 @@ pub(super) fn bubble_context_menu(
             frame_resp.response.rect
         });
     let outer_menu_rect = area_resp.inner;
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(ctx_menu_rect_key, outer_menu_rect));
 
     let (hover_pos, interact_pos, pointer_pressed_or_clicked, esc_pressed, now_time) =
         ui.ctx().input(|i| {
@@ -6981,10 +7333,12 @@ pub(super) fn bubble_context_menu(
     if close_menu {
         ui.ctx().data_mut(|d| {
             d.remove::<Rect>(flyout_rect_key);
+            d.remove::<Rect>(ctx_menu_rect_key);
             d.remove::<(String, Pos2, usize)>(ctx_menu_key);
             d.remove::<bool>(translate_sub_key);
             d.remove::<f64>(open_time_key);
         });
+        clear_captured_selected_label_text(ui.ctx());
         ui.ctx().request_repaint();
     }
 
@@ -7402,8 +7756,10 @@ pub(super) fn render_hover_reaction_bar(
     if !should_show {
         return None;
     }
-    ui.ctx()
-        .data_mut(|d| d.insert_temp(hover_state_id, (msg_key.clone(), bar_rect, frame_now)));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(hover_state_id, (msg_key.clone(), bar_rect, frame_now));
+        d.insert_temp(Id::new(BUBBLE_HOVER_BAR_RECT_KEY), bar_rect);
+    });
 
     let mut action = None;
 
@@ -7859,4 +8215,554 @@ fn long_message_with_link_keeps_full_text_instead_of_truncating_card_title() {
         short_share.link_title.as_deref(),
         &s_cap
     ));
+}
+
+#[cfg(test)]
+mod label_selection_right_click_tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    fn mk_input(time: f64, events: Vec<egui::Event>) -> egui::RawInput {
+        egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(900.0, 600.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        }
+    }
+
+    /// Render a single selectable message bubble (with optional focused composer TextEdit)
+    /// and return `(bubble_rect, label_rect, copied_text, has_selection, captured_selected)`.
+    fn run_scene(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        msg: &ChatMessage,
+        composer_buf: Option<&RefCell<String>>,
+        focus_composer_id: Option<&RefCell<Option<Id>>>,
+    ) -> (Rect, Rect, String, bool, Option<String>) {
+        let pal = ThemePalette::dark();
+        let emojis = HashMap::new();
+        let bubble_rect = RefCell::new(Rect::NOTHING);
+        let label_rect = RefCell::new(Rect::NOTHING);
+
+        let full = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let fr = egui::Frame::none()
+                    .inner_margin(Margin::same(16.0))
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        let resp = ui.add(
+                            egui::Label::new(
+                                RichText::new(&msg.text).size(14.0).color(pal.text_primary),
+                            )
+                            .wrap(),
+                        );
+                        *label_rect.borrow_mut() = resp.rect;
+                    });
+                *bubble_rect.borrow_mut() = fr.response.rect;
+                let _ = bubble_context_menu(
+                    ui,
+                    &fr.response,
+                    msg,
+                    0,
+                    &pal,
+                    &emojis,
+                    false,
+                    "Bạn bè",
+                    false,
+                );
+                if let Some(buf) = composer_buf {
+                    ui.add_space(40.0);
+                    let mut text = buf.borrow_mut();
+                    let te = ui.text_edit_singleline(&mut *text);
+                    if let Some(slot) = focus_composer_id {
+                        *slot.borrow_mut() = Some(te.id);
+                    }
+                }
+            });
+        });
+
+        let has_sel = egui::text_selection::LabelSelectionState::load(ctx).has_selection();
+        let captured = active_selected_label_text(ctx);
+        (
+            bubble_rect.into_inner(),
+            label_rect.into_inner(),
+            full.platform_output.copied_text,
+            has_sel,
+            captured,
+        )
+    }
+
+    fn find_menu_item_pos(ctx: &egui::Context, target_label: &str, msg: &ChatMessage) -> Option<Pos2> {
+        let menu_rect = ctx.data(|d| d.get_temp::<Rect>(Id::new(BUBBLE_CTX_MENU_RECT_KEY)))?;
+        // Find the rendered text shape matching `target_label` inside the context menu rect.
+        let mut found: Option<Pos2> = None;
+        let pal = ThemePalette::dark();
+        let emojis = HashMap::new();
+        let full = ctx.run(mk_input(2.0, vec![]), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let fr = egui::Frame::none()
+                    .inner_margin(Margin::same(16.0))
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&msg.text).size(14.0).color(pal.text_primary),
+                            )
+                            .wrap(),
+                        );
+                    });
+                let _ = bubble_context_menu(
+                    ui,
+                    &fr.response,
+                    msg,
+                    0,
+                    &pal,
+                    &emojis,
+                    false,
+                    "Bạn bè",
+                    false,
+                );
+            });
+        });
+        for clipped in &full.shapes {
+            if let egui::Shape::Text(ts) = &clipped.shape {
+                if ts.galley.text() == target_label && menu_rect.expand(4.0).contains(ts.pos) {
+                    let r = Rect::from_min_size(ts.pos, ts.galley.size());
+                    found = Some(r.center());
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn right_click_preserves_highlighted_substring_and_copies_selected_text() {
+        let ctx = egui::Context::default();
+        install_label_selection_right_click_guard(&ctx);
+        let msg = ChatMessage {
+            id: "m_sel_1".into(),
+            ts: 1700000000000,
+            text: "mà cần code như này tôi đang fix bug thì chuối phết".into(),
+            ..Default::default()
+        };
+
+        // Frame 0: initial layout so we know exact label rect.
+        let (_, label_rect, _, _, _) = run_scene(&ctx, mk_input(0.1, vec![]), &msg, None, None);
+        let y = label_rect.center().y;
+        let x_start = label_rect.left() + label_rect.width() * 0.25;
+        let x_end = label_rect.left() + label_rect.width() * 0.72;
+        let p_start = Pos2::new(x_start, y);
+        let p_end = Pos2::new(x_end, y);
+        let p_mid = Pos2::new((x_start + x_end) * 0.5, y);
+
+        // Drag-select a substring inside the message label.
+        let _ = run_scene(
+            &ctx,
+            mk_input(
+                0.2,
+                vec![
+                    egui::Event::PointerMoved(p_start),
+                    egui::Event::PointerButton {
+                        pos: p_start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            &msg,
+            None,
+            None,
+        );
+        let _ = run_scene(
+            &ctx,
+            mk_input(0.3, vec![egui::Event::PointerMoved(p_end)]),
+            &msg,
+            None,
+            None,
+        );
+        let (_, _, _, has_sel_after_drag, _) = run_scene(
+            &ctx,
+            mk_input(
+                0.4,
+                vec![egui::Event::PointerButton {
+                    pos: p_end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            &msg,
+            None,
+            None,
+        );
+        assert!(has_sel_after_drag, "drag should create an active label selection");
+
+        // Right-click PRESS right on top of the highlighted substring.
+        let (_, _, copied_on_rmb_down, has_sel_after_rmb_down, _) = run_scene(
+            &ctx,
+            mk_input(
+                0.5,
+                vec![
+                    egui::Event::PointerMoved(p_mid),
+                    egui::Event::PointerButton {
+                        pos: p_mid,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            &msg,
+            None,
+            None,
+        );
+        assert!(
+            has_sel_after_rmb_down,
+            "right-click press must NOT clear the highlighted text selection"
+        );
+        assert!(
+            copied_on_rmb_down.is_empty(),
+            "right-click press must not touch the OS clipboard"
+        );
+
+        // Right-click RELEASE: context menu opens, selection stays highlighted, substring is captured!
+        let (_, _, copied_on_rmb_up, has_sel_after_rmb_up, captured) = run_scene(
+            &ctx,
+            mk_input(
+                0.6,
+                vec![egui::Event::PointerButton {
+                    pos: p_mid,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            &msg,
+            None,
+            None,
+        );
+        assert!(
+            has_sel_after_rmb_up,
+            "selection highlight must remain active when context menu opens"
+        );
+        assert!(
+            copied_on_rmb_up.is_empty(),
+            "opening context menu must not overwrite OS clipboard before user clicks Copy"
+        );
+        let selected_str = captured.expect("context menu must capture exact highlighted substring");
+        assert!(
+            msg.text.contains(&selected_str),
+            "captured substring {selected_str:?} must belong to message text"
+        );
+        assert!(
+            selected_str.len() < msg.text.len() && selected_str.len() >= 3,
+            "captured substring {selected_str:?} must be the partial selection, not empty or full msg"
+        );
+
+        // Ctrl+C while context menu is open must also copy the exact highlighted substring.
+        let (_, _, ctrl_c_copied, has_sel_after_ctrl_c, _) = run_scene(
+            &ctx,
+            mk_input(0.7, vec![egui::Event::Copy]),
+            &msg,
+            None,
+            None,
+        );
+        assert_eq!(ctrl_c_copied, selected_str);
+        assert!(has_sel_after_ctrl_c);
+
+        // Clicking "Copy đoạn đã chọn" in the open context menu copies the exact substring and closes menu.
+        let copy_item_pos = find_menu_item_pos(&ctx, "Copy đoạn đã chọn", &msg)
+            .expect("context menu must render 'Copy đoạn đã chọn'");
+        let (_, _, _, has_sel_on_menu_down, _) = run_scene(
+            &ctx,
+            mk_input(
+                2.2,
+                vec![
+                    egui::Event::PointerMoved(copy_item_pos),
+                    egui::Event::PointerButton {
+                        pos: copy_item_pos,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            &msg,
+            None,
+            None,
+        );
+        assert!(
+            has_sel_on_menu_down,
+            "pressing LMB on context menu copy item must preserve highlight"
+        );
+        let (_, _, clicked_copied, _, _) = run_scene(
+            &ctx,
+            mk_input(
+                2.3,
+                vec![egui::Event::PointerButton {
+                    pos: copy_item_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            &msg,
+            None,
+            None,
+        );
+        assert_eq!(
+            clicked_copied, selected_str,
+            "clicking 'Copy đoạn đã chọn' must copy the exact highlighted substring"
+        );
+        let menu_still_open = ctx
+            .data(|d| d.get_temp::<(String, Pos2, usize)>(Id::new(BUBBLE_CTX_MENU_KEY)))
+            .is_some();
+        assert!(!menu_still_open, "context menu should close after copying");
+    }
+
+    #[test]
+    fn right_click_on_bubble_padding_and_with_focused_composer_still_copies_label_selection() {
+        let ctx = egui::Context::default();
+        install_label_selection_right_click_guard(&ctx);
+        let msg = ChatMessage {
+            id: "m_sel_2".into(),
+            ts: 1700000000100,
+            text: "Xin chào anh em đang kiểm thử chức năng bôi đen".into(),
+            ..Default::default()
+        };
+        let composer = RefCell::new("soạn thảo nháp trong ô chat".to_string());
+        let composer_id = RefCell::new(None);
+
+        let (bubble_rect, label_rect, _, _, _) =
+            run_scene(&ctx, mk_input(0.1, vec![]), &msg, Some(&composer), Some(&composer_id));
+        let te_id = composer_id.borrow().expect("composer TextEdit id");
+
+        // Drag-select right-to-left (backwards) inside the message label.
+        let y = label_rect.center().y;
+        let p_start = Pos2::new(label_rect.left() + label_rect.width() * 0.65, y);
+        let p_end = Pos2::new(label_rect.left() + label_rect.width() * 0.18, y);
+        let padding_pos = Pos2::new(bubble_rect.left() + 4.0, bubble_rect.top() + 4.0);
+
+        let _ = run_scene(
+            &ctx,
+            mk_input(
+                0.2,
+                vec![
+                    egui::Event::PointerMoved(p_start),
+                    egui::Event::PointerButton {
+                        pos: p_start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            &msg,
+            Some(&composer),
+            None,
+        );
+        let _ = run_scene(
+            &ctx,
+            mk_input(0.3, vec![egui::Event::PointerMoved(p_end)]),
+            &msg,
+            Some(&composer),
+            None,
+        );
+        let _ = run_scene(
+            &ctx,
+            mk_input(
+                0.4,
+                vec![egui::Event::PointerButton {
+                    pos: p_end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            &msg,
+            Some(&composer),
+            None,
+        );
+
+        // Same-frame right-click (press + release) on bubble padding outside label text!
+        let (_, _, copied, has_sel, captured) = run_scene(
+            &ctx,
+            mk_input(
+                0.5,
+                vec![
+                    egui::Event::PointerMoved(padding_pos),
+                    egui::Event::PointerButton {
+                        pos: padding_pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: padding_pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            &msg,
+            Some(&composer),
+            None,
+        );
+        assert!(has_sel, "right-clicking bubble padding must keep highlight");
+        assert!(copied.is_empty(), "silent probe must not overwrite clipboard");
+        let captured = captured.expect("same-frame right-click must capture label selection");
+        assert!(
+            msg.text.contains(&captured) && !composer.borrow().contains(&captured),
+            "captured text {captured:?} must come from message label, not focused composer"
+        );
+
+        // Also test RMB press + slight mouse jitter while holding RMB + composer auto-focused
+        // on RMB release -> must still capture label selection AND restore composer focus!
+        let jitter_pos = Pos2::new(padding_pos.x + 3.0, padding_pos.y + 2.0);
+        let _ = run_scene(
+            &ctx,
+            mk_input(
+                0.6,
+                vec![
+                    egui::Event::PointerMoved(padding_pos),
+                    egui::Event::PointerButton {
+                        pos: padding_pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            &msg,
+            Some(&composer),
+            None,
+        );
+        let (_, _, _, has_sel_jitter, _) = run_scene(
+            &ctx,
+            mk_input(0.65, vec![egui::Event::PointerMoved(jitter_pos)]),
+            &msg,
+            Some(&composer),
+            None,
+        );
+        assert!(has_sel_jitter, "moving mouse while holding RMB must not corrupt selection");
+        ctx.memory_mut(|m| m.request_focus(te_id));
+        let (_, _, _, has_sel_after_jitter_up, captured_after_jitter) = run_scene(
+            &ctx,
+            mk_input(
+                0.7,
+                vec![egui::Event::PointerButton {
+                    pos: jitter_pos,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            &msg,
+            Some(&composer),
+            None,
+        );
+        assert!(has_sel_after_jitter_up);
+        assert_eq!(captured_after_jitter.as_deref(), Some(captured.as_str()));
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(te_id),
+            "composer focus must be restored after silent probe"
+        );
+    }
+
+    #[test]
+    fn plain_single_click_without_drag_does_not_show_copy_selection_option() {
+        let ctx = egui::Context::default();
+        install_label_selection_right_click_guard(&ctx);
+        let msg = ChatMessage {
+            id: "m_sel_3".into(),
+            ts: 1700000000200,
+            text: "Tin nhắn thường không bôi đen".into(),
+            ..Default::default()
+        };
+
+        let (_, label_rect, _, _, _) = run_scene(&ctx, mk_input(0.1, vec![]), &msg, None, None);
+        let p = label_rect.center();
+
+        // Single click (no drag) then right-click.
+        let _ = run_scene(
+            &ctx,
+            mk_input(
+                0.2,
+                vec![
+                    egui::Event::PointerMoved(p),
+                    egui::Event::PointerButton {
+                        pos: p,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+            ),
+            &msg,
+            None,
+            None,
+        );
+        let _ = run_scene(
+            &ctx,
+            mk_input(
+                0.3,
+                vec![egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            &msg,
+            None,
+            None,
+        );
+        let _ = run_scene(
+            &ctx,
+            mk_input(
+                0.4,
+                vec![egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Secondary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            &msg,
+            None,
+            None,
+        );
+        let (_, _, _, _, captured) = run_scene(
+            &ctx,
+            mk_input(
+                0.5,
+                vec![egui::Event::PointerButton {
+                    pos: p,
+                    button: egui::PointerButton::Secondary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            ),
+            &msg,
+            None,
+            None,
+        );
+        assert!(
+            captured.is_none(),
+            "single click without drag must not trigger 'Copy đoạn đã chọn'"
+        );
+        assert!(
+            find_menu_item_pos(&ctx, "Copy đoạn đã chọn", &msg).is_none(),
+            "'Copy đoạn đã chọn' should stay hidden when no text was highlighted"
+        );
+        assert!(
+            find_menu_item_pos(&ctx, "Copy tin nhắn", &msg).is_some(),
+            "'Copy tin nhắn' must still be shown"
+        );
+    }
 }

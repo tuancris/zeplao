@@ -3,6 +3,12 @@
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 follows [Semantic Versioning](https://semver.org/).
 
+## [1.1.51] - 2026-12-31
+
+### Fixed
+
+- Sửa lỗi bôi đen một đoạn chữ trong tin nhắn rồi nhấn chuột phải bị mất vùng bôi đen và không sao chép được đúng đoạn đã chọn: giữ nguyên vùng chọn xuyên suốt thao tác chuột phải (kể cả khi nhấn vào vùng đệm bong bóng, rung chuột nhẹ hoặc khi ô soạn thảo đang giữ focus) và bổ sung mục **Copy đoạn đã chọn** ngay phía trên **Copy tin nhắn** trong menu chuột phải.
+
 ## [1.1.50] - 2026-12-30
 
 ### Added
